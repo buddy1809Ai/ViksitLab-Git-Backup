@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { askAIAssistant, getHint, generateQuiz, evaluateAnswer, analyzePerformance } from '../../services/aiAPI';
+import { askAIAssistant, getHint, generateQuiz, evaluateAnswer, analyzePerformance, generateLabReport } from '../../services/aiAPI';
 import Button from '../common/Button';
 
 const AIAssistant = ({ context = {} }) => {
@@ -7,13 +7,14 @@ const AIAssistant = ({ context = {} }) => {
     {
       id: 1,
       sender: 'ai',
-      text: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment, click "💡 Get Hint" for Socratic guidance, request a Quiz, or ask for performance insights.',
+      text: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment, click "💡 Get Hint" for Socratic guidance, request a Quiz, analyze performance, or generate a Lab Report.',
       suggestedPrompts: [
         'What formula applies here?',
         'How does mass affect acceleration?',
         'Give me a hint for the current step.',
         '📝 Test my knowledge with a Quiz',
-        '📊 Analyze my learning performance'
+        '📊 Analyze my learning performance',
+        '📄 Generate Lab Report'
       ],
       voiceText: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment.'
     }
@@ -59,6 +60,13 @@ const AIAssistant = ({ context = {} }) => {
     // Check if user clicked Performance Analysis trigger prompt
     if (query.includes('Analyze my learning performance') || query.includes('performance') || query.includes('Performance')) {
       handleRequestPerformanceAnalysis();
+      if (!textOverride) setInput('');
+      return;
+    }
+
+    // Check if user clicked Lab Report trigger prompt
+    if (query.includes('Lab Report') || query.includes('report') || query.includes('Report')) {
+      handleRequestLabReport();
       if (!textOverride) setInput('');
       return;
     }
@@ -247,6 +255,61 @@ const AIAssistant = ({ context = {} }) => {
     } catch (err) {
       console.error('[ViksitAI] Performance UI Error:', err);
       setError(err.message || 'Error fetching performance analysis.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestLabReport = async () => {
+    if (loading) return;
+
+    const userReportMsg = {
+      id: Date.now(),
+      sender: 'user',
+      text: '📄 Generating AI Lab Report...'
+    };
+
+    setMessages(prev => [...prev, userReportMsg]);
+    setLoading(true);
+    setError(null);
+
+    try {
+      const res = await generateLabReport(
+        context.experiment || {},
+        context.simulation || {},
+        context.student || {},
+        language
+      );
+
+      if (res && res.success && res.data) {
+        const report = res.data;
+        const formattedReport = `📄 **AI Lab Report: ${report.title}**\n\n` +
+          `**Objective**: ${report.objective}\n\n` +
+          `**Theory**: ${report.theory}\n\n` +
+          `**Formula**: ${report.formula}\n\n` +
+          `**Parameters Used**:\n${report.parameters.map(p => `  • ${p}`).join('\n')}\n\n` +
+          `**Observations**:\n${report.observations.map(o => `  • ${o}`).join('\n')}\n\n` +
+          `**Calculations**:\n${report.calculations.map(c => `  • ${c}`).join('\n')}\n\n` +
+          `**Conclusion**: ${report.conclusion}`;
+
+        const aiMsg = {
+          id: Date.now() + 1,
+          sender: 'ai',
+          text: formattedReport,
+          suggestedPrompts: [
+            'Export report summary',
+            'Ask a follow-up question',
+            'Test me with a quiz on this lab'
+          ],
+          voiceText: report.voiceText || `Lab report generated for ${report.title}.`
+        };
+        setMessages(prev => [...prev, aiMsg]);
+      } else {
+        setError((res && res.error) ? res.error : 'Failed to generate lab report.');
+      }
+    } catch (err) {
+      console.error('[ViksitAI] Lab Report UI Error:', err);
+      setError(err.message || 'Error generating lab report.');
     } finally {
       setLoading(false);
     }

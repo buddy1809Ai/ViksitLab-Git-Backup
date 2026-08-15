@@ -35,10 +35,18 @@ export const analyzePerformance = async (performanceData = {}, student = {}, ava
   });
 };
 
+export const generateLabReport = async (experiment = {}, simulation = {}, student = {}, language = 'en') => {
+  return request('/ai/report', {
+    method: 'POST',
+    body: JSON.stringify({ experiment, simulation, student, language })
+  });
+};
+
 export default {
   askAIAssistant,
   getHint,
   generateQuiz,
   evaluateAnswer,
-  analyzePerformance
+  analyzePerformance,
+  generateLabReport
 };

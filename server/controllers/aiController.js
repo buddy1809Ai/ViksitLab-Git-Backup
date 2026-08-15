@@ -3,7 +3,8 @@ import {
   generateHintResponse,
   generateQuizResponse,
   evaluateQuizAnswerResponse,
-  generatePerformanceAnalysisResponse
+  generatePerformanceAnalysisResponse,
+  generateLabReportResponse
 } from '../services/aiService.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
@@ -170,17 +171,10 @@ export const evaluateAIQuizAnswer = async (req, res, next) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/ai/performance
-//
-// Body:
-//   performanceData      {object}  optional — performance stats, topic performance, recent attempts
-//   student              {object}  optional — student level and profile info
-//   availableExperiments {Array}   optional — list of available experiments in platform
-//   language             {string}  optional — 'en' | 'hi' | 'mr' | 'hinglish' (default: 'en')
 // ─────────────────────────────────────────────────────────────────────────────
 export const analyzeStudentPerformance = async (req, res, next) => {
   const { performanceData, performance, student, availableExperiments, language } = req.body;
 
-  // Support both performanceData or performance parameter naming
   const perfData = performanceData || performance || {};
 
   if (typeof perfData !== 'object') {
@@ -199,6 +193,44 @@ export const analyzeStudentPerformance = async (req, res, next) => {
 
     return res.status(200).json(
       new ApiResponse(200, perfResponse, 'Student performance analyzed successfully')
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/report
+//
+// Body:
+//   experiment    {object}  optional — experiment metadata
+//   simulation    {object}  optional — simulation parameters, derived values, observations
+//   student       {object}  optional — student profile info
+//   language      {string}  optional — 'en' | 'hi' | 'mr' | 'hinglish' (default: 'en')
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateAILabReport = async (req, res, next) => {
+  const { experiment, simulation, student, language } = req.body;
+
+  if (experiment !== undefined && typeof experiment !== 'object') {
+    return next(new ApiError(400, '"experiment" must be an object when provided.'));
+  }
+
+  if (simulation !== undefined && typeof simulation !== 'object') {
+    return next(new ApiError(400, '"simulation" must be an object when provided.'));
+  }
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+
+  try {
+    const reportResponse = await generateLabReportResponse(
+      experiment || {},
+      simulation || {},
+      student || {},
+      resolvedLanguage
+    );
+
+    return res.status(200).json(
+      new ApiResponse(200, reportResponse, 'Lab report generated successfully')
     );
   } catch (error) {
     next(error);

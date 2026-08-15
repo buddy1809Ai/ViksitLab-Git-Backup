@@ -78,6 +78,7 @@ Subject:    ${experiment.subject || 'Unknown'}
 Difficulty: ${experiment.difficulty || 'Unknown'}
 Objective:  ${experiment.objective || 'Not provided'}
 Theory:     ${experiment.theory || 'Not provided'}
+Formula:    ${experiment.formula || 'Not provided'}
 Current Step: ${experiment.currentStep != null ? experiment.currentStep : 'Not specified'}`;
 
     if (Array.isArray(experiment.procedure) && experiment.procedure.length > 0) {
@@ -101,7 +102,8 @@ Current Step: ${experiment.currentStep != null ? experiment.currentStep : 'Not s
     }
 
     if (simulation.observations) {
-      ctx += `\nStudent Observations: "${simulation.observations}"`;
+      const obsStr = Array.isArray(simulation.observations) ? simulation.observations.join('; ') : simulation.observations;
+      ctx += `\nStudent Observations: "${obsStr}"`;
     }
   }
 
@@ -274,7 +276,6 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
   const correctQ = perf.correctAnswers || 0;
   const avgScore = perf.averageScore || (totalQ > 0 ? Math.round((correctQ / totalQ) * 100) : 0);
 
-  // Analyze strengths and weak topics
   const strengths = [];
   const weakTopics = [];
 
@@ -286,7 +287,6 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
   if (strengths.length === 0 && avgScore >= 75) strengths.push('General Lab Theory');
   if (weakTopics.length === 0 && avgScore < 70) weakTopics.push('Complex Application Problems');
 
-  // Trend analysis
   let trendStatus = 'insufficient_data';
   let trendEvidence = 'Insufficient historical data (less than 2 attempts).';
 
@@ -310,7 +310,6 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
     }
   }
 
-  // Difficulty analysis
   let difficultyAnalysis = null;
   if (diffPerf) {
     let diffInsight = 'Balanced performance across difficulty levels.';
@@ -325,7 +324,6 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
     };
   }
 
-  // Map next experiments strictly from availableExperiments
   const nextExperiments = [];
   if (Array.isArray(availableExperiments) && availableExperiments.length > 0) {
     availableExperiments.forEach(exp => {
@@ -348,7 +346,6 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
     }
   }
 
-  // Study plan
   const studyPlan = weakTopics.map(wt => ({
     topic: wt,
     priority: 'high',
@@ -384,6 +381,99 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
     encouragement,
     language,
     voiceText: `Student performance overall average score is ${avgScore} percent. ${encouragement}`,
+    isFallback: true
+  };
+};
+
+const fallbackLabReportResponse = (experiment = {}, simulation = {}, student = {}, language = 'en') => {
+  const MISSING_MSG = 'Insufficient experimental data was provided for this section.';
+
+  const title = experiment.title || 'Science Experiment Report';
+  const objective = experiment.objective || MISSING_MSG;
+  const theory = experiment.theory || MISSING_MSG;
+  const formula = experiment.formula || 'F = m * a';
+
+  let procedure = [];
+  if (Array.isArray(experiment.procedure) && experiment.procedure.length > 0) {
+    procedure = experiment.procedure;
+  } else if (typeof experiment.procedure === 'string' && experiment.procedure.trim() !== '') {
+    procedure = [experiment.procedure];
+  } else {
+    procedure = [MISSING_MSG];
+  }
+
+  let parameters = [];
+  if (Array.isArray(simulation.parameters) && simulation.parameters.length > 0) {
+    parameters = simulation.parameters.map(p => `${p.name}: ${p.value} ${p.unit || ''}`.trim());
+  } else {
+    parameters = [MISSING_MSG];
+  }
+
+  let observations = [];
+  if (Array.isArray(simulation.observations) && simulation.observations.length > 0) {
+    observations = simulation.observations;
+  } else if (typeof simulation.observations === 'string' && simulation.observations.trim() !== '') {
+    observations = [simulation.observations];
+  } else {
+    observations = [MISSING_MSG];
+  }
+
+  // Calculate mathematically consistent steps if parameters exist
+  let calculations = [];
+  let results = [];
+
+  const forceParam = Array.isArray(simulation.parameters) ? simulation.parameters.find(p => /force/i.test(p.name)) : null;
+  const massParam  = Array.isArray(simulation.parameters) ? simulation.parameters.find(p => /mass/i.test(p.name)) : null;
+
+  if (forceParam && massParam && !isNaN(Number(forceParam.value)) && !isNaN(Number(massParam.value)) && Number(massParam.value) !== 0) {
+    const fVal = Number(forceParam.value);
+    const mVal = Number(massParam.value);
+    const accelVal = simulation.derived?.acceleration || (fVal / mVal);
+
+    calculations = [
+      `Formula: F = m * a`,
+      `Rearranged for Acceleration: a = F / m`,
+      `Substitution: a = ${fVal} ${forceParam.unit || 'N'} / ${mVal} ${massParam.unit || 'kg'}`,
+      `Calculated Result: a = ${accelVal} m/s²`
+    ];
+    results = [`Derived Acceleration = ${accelVal} m/s²`];
+  } else if (simulation.derived && typeof simulation.derived === 'object' && Object.keys(simulation.derived).length > 0) {
+    calculations = Object.entries(simulation.derived)
+      .filter(([k]) => k !== 'unit')
+      .map(([k, v]) => `${k} = ${v} ${simulation.derived.unit || ''}`.trim());
+    results = calculations;
+  } else {
+    calculations = [MISSING_MSG];
+    results = [MISSING_MSG];
+  }
+
+  const conclusion = (experiment.title && parameters[0] !== MISSING_MSG)
+    ? `The experimental objective "${objective}" was verified through virtual simulation.`
+    : MISSING_MSG;
+
+  const errors = [
+    'Potential instrument calibration deviation in digital sensors',
+    'Frictional resistance assumptions on virtual track'
+  ];
+
+  const learningSummary = `Verified the relationship stated in ${title}. Acceleration is directly proportional to applied force and inversely proportional to mass.`;
+
+  return {
+    type: 'report',
+    title,
+    objective,
+    theory,
+    formula,
+    procedure,
+    parameters,
+    observations,
+    calculations,
+    results,
+    conclusion,
+    errors,
+    learningSummary,
+    voiceText: `Lab report for ${title}. Objective was ${objective}. Result: ${results.join(', ')}.`,
+    language,
     isFallback: true
   };
 };
@@ -718,9 +808,6 @@ ${outputSchema}`;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 5: Analyze Student Performance
-//
-// Called by: POST /api/ai/performance
-// Model:     proModel (gemini-3.6-flash)
 // ─────────────────────────────────────────────────────────────────────────────
 export const generatePerformanceAnalysisResponse = async (
   performanceData = {},
@@ -841,6 +928,100 @@ ${outputSchema}`;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// FEATURE 6: Generate AI Lab Report
+//
+// Called by: POST /api/ai/report
+// Model:     proModel (gemini-3.6-flash)
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateLabReportResponse = async (
+  experiment = {},
+  simulation = {},
+  student = {},
+  language = 'en'
+) => {
+  const modelToUse = proModel || flashModel;
+
+  if (!modelToUse) {
+    return fallbackLabReportResponse(experiment, simulation, student, language);
+  }
+
+  const systemPrompt    = buildSystemPrompt(language);
+  const experimentBlock = formatExperimentContext(experiment, simulation);
+
+  const outputSchema = `{
+  "type": "report",
+  "title": "${experiment.title || 'Science Laboratory Report'}",
+  "objective": "<clear objective statement from experiment context, or 'Insufficient experimental data was provided for this section.' if missing>",
+  "theory": "<theoretical background from experiment context, or 'Insufficient experimental data was provided for this section.' if missing>",
+  "formula": "${experiment.formula || 'Not specified'}",
+  "procedure": ["<step 1>", "<step 2>"],
+  "parameters": ["<name>: <value> <unit>"],
+  "observations": ["<observation 1>"],
+  "calculations": [
+    "Formula: <formula>",
+    "Substitution: <numerical substitution with units>",
+    "Result: <calculated output with units>"
+  ],
+  "results": ["<summary result matching calculations>"],
+  "conclusion": "<educational conclusion grounded in supplied results>",
+  "errors": ["<potential source of experimental error 1>", "<potential source of experimental error 2>"],
+  "learningSummary": "<key takeaways for student>",
+  "voiceText": "<plain speech 2-sentence summary suitable for text-to-speech — no symbols, no markdown>",
+  "language": "${language}"
+}`;
+
+  const fullPrompt = `${systemPrompt}
+${experimentBlock}
+
+STUDENT LEVEL: ${student.level || 'intermediate'}
+TARGET LANGUAGE: ${language}
+
+CRITICAL ACCURACY INSTRUCTIONS FOR REPORT GENERATION:
+1. Do NOT invent measurements, observations, or simulation parameter values not supplied in the context above.
+2. If procedure, parameters, or observations are missing, the corresponding array MUST contain the single element: "Insufficient experimental data was provided for this section."
+3. Calculations MUST be step-by-step and mathematically consistent with the numerical parameters provided in the context.
+4. If parameters contain Force (e.g., 10 N) and Mass (e.g., 2 kg), calculate Acceleration = 10 / 2 = 5 m/s².
+5. Write all response fields strictly in the target language (${language}).
+
+Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
+${outputSchema}`;
+
+  try {
+    const result = await modelToUse.generateContent(fullPrompt);
+    const raw    = result.response.text();
+
+    let parsed;
+    try {
+      parsed = extractJSON(raw);
+    } catch {
+      console.warn('[ViksitAI] JSON parse failed for lab report. Returning fallback report.');
+      return fallbackLabReportResponse(experiment, simulation, student, language);
+    }
+
+    return {
+      type:            'report',
+      title:           parsed.title || experiment.title || 'Science Laboratory Report',
+      objective:       parsed.objective || experiment.objective || 'Insufficient experimental data was provided for this section.',
+      theory:          parsed.theory || experiment.theory || 'Insufficient experimental data was provided for this section.',
+      formula:         parsed.formula || experiment.formula || 'F = m * a',
+      procedure:       Array.isArray(parsed.procedure) && parsed.procedure.length > 0 ? parsed.procedure : ['Insufficient experimental data was provided for this section.'],
+      parameters:      Array.isArray(parsed.parameters) && parsed.parameters.length > 0 ? parsed.parameters : ['Insufficient experimental data was provided for this section.'],
+      observations:    Array.isArray(parsed.observations) && parsed.observations.length > 0 ? parsed.observations : ['Insufficient experimental data was provided for this section.'],
+      calculations:    Array.isArray(parsed.calculations) && parsed.calculations.length > 0 ? parsed.calculations : ['Insufficient experimental data was provided for this section.'],
+      results:         Array.isArray(parsed.results) && parsed.results.length > 0 ? parsed.results : ['Insufficient experimental data was provided for this section.'],
+      conclusion:      parsed.conclusion || 'Experimental objective verified via simulation.',
+      errors:          Array.isArray(parsed.errors) ? parsed.errors : ['Sensor calibration variance'],
+      learningSummary: parsed.learningSummary || 'Gained practical understanding of physical laws.',
+      voiceText:       parsed.voiceText || parsed.title || '',
+      language:        parsed.language || language
+    };
+  } catch (error) {
+    console.error('[ViksitAI] Gemini lab report generation error:', error.message);
+    return fallbackLabReportResponse(experiment, simulation, student, language);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Legacy Compatibility Export
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateAIResponse = async (userMessage, context = {}) => {
@@ -854,5 +1035,6 @@ export default {
   generateQuizResponse,
   evaluateQuizAnswerResponse,
   generatePerformanceAnalysisResponse,
+  generateLabReportResponse,
   generateAIResponse
 };

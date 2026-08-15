@@ -4,7 +4,8 @@ import {
   getAIHint,
   generateAIQuiz,
   evaluateAIQuizAnswer,
-  analyzeStudentPerformance
+  analyzeStudentPerformance,
+  generateAILabReport
 } from '../controllers/aiController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
 
@@ -26,7 +27,7 @@ router.post('/evaluate', evaluateAIQuizAnswer);
 // ─── Phase 4: Student performance analysis ─────────────────────────────────
 router.post('/performance', analyzeStudentPerformance);
 
-// ─── Phase 5: Lab report generation (coming next) ───────────────────────────
-// router.post('/report', generateLabReport);
+// ─── Phase 5: Lab report generation ─────────────────────────────────────────
+router.post('/report', generateAILabReport);
 
 export default router;
