@@ -1,5 +1,5 @@
 import express from 'express';
-import { chatWithAI } from '../controllers/aiController.js';
+import { chatWithAI, getAIHint } from '../controllers/aiController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -7,11 +7,11 @@ const router = express.Router();
 // All AI routes require an authenticated user
 router.use(authMiddleware);
 
-// ─── Phase 1: Context-aware chat (implemented) ───────────────────────────────
+// ─── Phase 1: Context-aware chat ─────────────────────────────────────────────
 router.post('/chat', chatWithAI);
 
-// ─── Phase 2: Socratic hint system (coming next) ────────────────────────────
-// router.post('/hint', getHint);
+// ─── Phase 2: Socratic hint system ──────────────────────────────────────────
+router.post('/hint', getAIHint);
 
 // ─── Phase 3: AI quiz generation and answer evaluation (coming next) ─────────
 // router.post('/quiz',     generateQuiz);

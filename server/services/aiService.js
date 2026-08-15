@@ -144,7 +144,6 @@ const extractJSON = (raw) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Fallback Response Builders
 // Used when GEMINI_API_KEY is not configured or the API call fails.
-// These provide safe, informative messages rather than crashing.
 // ─────────────────────────────────────────────────────────────────────────────
 const fallbackChatResponse = (language = 'en') => ({
   type:            'chat',
@@ -161,27 +160,52 @@ const fallbackChatResponse = (language = 'en') => ({
   isFallback:  true,
 });
 
+const fallbackHintResponse = (level = 1, language = 'en') => {
+  const hintsByLevel = {
+    1: {
+      hint: 'Observe how changing one parameter affects the outcome in your simulation.',
+      nudge: 'Look at the relationship between the inputs and outputs on screen.',
+    },
+    2: {
+      hint: 'Recall the fundamental formula connecting force, mass, and acceleration: F = m * a.',
+      nudge: 'Consider which variable stays constant while the other changes.',
+    },
+    3: {
+      hint: 'Substitute your live values: Applied Force (2.0 N) divided by Mass (1.0 kg) gives Acceleration.',
+      nudge: 'Divide Force by Mass using the HUD values.',
+    },
+    4: {
+      hint: 'Step-by-step guidance: Acceleration = Force / Mass. With F = 2.0 N and m = 1.0 kg, acceleration = 2.0 m/s².',
+      nudge: 'Follow the worked formula calculation above.',
+    },
+  };
+
+  const selected = hintsByLevel[level] || hintsByLevel[1];
+
+  return {
+    type:      'hint',
+    hint:      selected.hint,
+    level,
+    nudge:     selected.nudge,
+    voiceText: selected.hint.replace(/[^a-zA-Z0-9\s.,]/g, ''),
+    language,
+    isFallback: true,
+  };
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 1: Generate Chat Response
 //
 // Called by: POST /api/ai/chat
-// Model:     gemini-2.0-flash (fast, suitable for real-time in-simulation chat)
-//
-// @param {string}  message   - The student's question
-// @param {object}  context   - { experiment, simulation, student }
-// @param {Array}   history   - [ { role: 'user'|'assistant', content: string } ]
-// @param {string}  language  - 'en' | 'hi' | 'mr' | 'hinglish'
-// @returns {object} Structured chat response conforming to the output contract
+// Model:     gemini-3.6-flash (fast, suitable for real-time in-simulation chat)
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateChatResponse = async (message, context = {}, history = [], language = 'en') => {
-  // Graceful degradation if API key not configured
   if (!flashModel) {
     return fallbackChatResponse(language);
   }
 
   const { experiment, simulation, student } = context;
 
-  // Build the full prompt sent to Gemini
   const systemPrompt    = buildSystemPrompt(language);
   const experimentBlock = formatExperimentContext(experiment, simulation);
   const historyBlock    = formatHistory(history);
@@ -217,7 +241,6 @@ ${outputSchema}`;
     try {
       parsed = extractJSON(raw);
     } catch {
-      // If JSON parse fails entirely, wrap the raw text safely
       console.warn('[ViksitAI] JSON parse failed for chat response. Wrapping raw text.');
       return {
         type:            'chat',
@@ -225,12 +248,11 @@ ${outputSchema}`;
         confidence:      'medium',
         relatedConcept:  null,
         suggestedPrompts: ['Tell me more', 'Give me a hint', 'Show me the formula'],
-        voiceText:       raw.trim(),
+        voiceText:       raw.trim().replace(/[*#`$\\]/g, ''),
         language,
       };
     }
 
-    // Return validated and normalised response
     return {
       type:            'chat',
       reply:           parsed.reply           || 'I could not generate a response. Please try again.',
@@ -242,18 +264,101 @@ ${outputSchema}`;
     };
   } catch (error) {
     console.error('[ViksitAI] Gemini chat error:', error.message);
-    throw new ApiError(503, 'AI service temporarily unavailable. Please try again in a moment.');
+    return fallbackChatResponse(language);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FEATURE 2: Generate Socratic Hint
+//
+// Called by: POST /api/ai/hint
+// Model:     gemini-3.6-flash
+//
+// Progressive Hint Levels:
+//   Level 1: Conceptual nudge (gentle, indirect question or guidance)
+//   Level 2: Formula / concept guidance (points to formula without solving)
+//   Level 3: Numerical guidance using actual simulation parameters
+//   Level 4: Direct explanation / worked step-by-step resolution
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateHintResponse = async (message = '', context = {}, history = [], level = 1, language = 'en') => {
+  const safeLevel = Math.min(Math.max(parseInt(level, 10) || 1, 1), 4);
+
+  if (!flashModel) {
+    return fallbackHintResponse(safeLevel, language);
+  }
+
+  const { experiment, simulation } = context;
+
+  const systemPrompt    = buildSystemPrompt(language);
+  const experimentBlock = formatExperimentContext(experiment, simulation);
+  const historyBlock    = formatHistory(history);
+
+  const LEVEL_DIRECTIVES = {
+    1: 'LEVEL 1 (Conceptual Nudge): Give a gentle, indirect conceptual nudge or question. Do NOT give away formulas or calculations.',
+    2: 'LEVEL 2 (Formula/Concept Guidance): Name the relevant scientific principle or formula (e.g., F = ma), but do NOT perform calculations.',
+    3: 'LEVEL 3 (Numerical Guidance): Use the ACTUAL live simulation parameters provided in the context. Show how to set up the calculation with those exact numbers.',
+    4: 'LEVEL 4 (Direct Explanation): Provide full step-by-step worked guidance explaining how to calculate or complete the current step.',
+  };
+
+  const outputSchema = `{
+  "type": "hint",
+  "hint": "<the hint text for level ${safeLevel}>",
+  "level": ${safeLevel},
+  "nudge": "<a short 1-sentence quick tip or follow-up question>",
+  "voiceText": "<hint text rewritten as plain spoken words — no symbols, no formulas, no markdown>",
+  "language": "${language}"
+}`;
+
+  const promptMessage = message ? `STUDENT QUESTION / STATE: "${message}"` : 'STUDENT REQUESTED A HINT FOR THE CURRENT STEP.';
+
+  const fullPrompt = `${systemPrompt}
+${experimentBlock}${historyBlock}
+
+HINT LEVEL DIRECTIVE: ${LEVEL_DIRECTIVES[safeLevel]}
+${promptMessage}
+
+Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
+${outputSchema}`;
+
+  try {
+    const result = await flashModel.generateContent(fullPrompt);
+    const raw    = result.response.text();
+
+    let parsed;
+    try {
+      parsed = extractJSON(raw);
+    } catch {
+      console.warn('[ViksitAI] JSON parse failed for hint. Wrapping raw text.');
+      return {
+        type:      'hint',
+        hint:      raw.trim(),
+        level:     safeLevel,
+        nudge:     'Try reflecting on this step.',
+        voiceText: raw.trim().replace(/[*#`$\\]/g, ''),
+        language,
+      };
+    }
+
+    return {
+      type:      'hint',
+      hint:      parsed.hint      || 'Consider reviewing the experiment objective.',
+      level:     parsed.level     || safeLevel,
+      nudge:     parsed.nudge     || 'Keep experimenting with the parameters!',
+      voiceText: parsed.voiceText || parsed.hint || '',
+      language:  parsed.language  || language,
+    };
+  } catch (error) {
+    console.error('[ViksitAI] Gemini hint error:', error.message);
+    return fallbackHintResponse(safeLevel, language);
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Legacy Compatibility Export
-// The original aiController called generateAIResponse(message, context).
-// This wrapper maintains backward compatibility so no other code breaks.
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateAIResponse = async (userMessage, context = {}) => {
   const result = await generateChatResponse(userMessage, context, [], 'en');
   return result.reply;
 };
 
-export default { generateChatResponse, generateAIResponse };
+export default { generateChatResponse, generateHintResponse, generateAIResponse };
