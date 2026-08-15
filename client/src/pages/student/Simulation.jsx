@@ -50,6 +50,32 @@ const Simulation = () => {
     window.location.href = `/student/quiz?id=${labId}`;
   };
 
+  // Construct live context payload for ViksitAI Assistant
+  const simulationContext = {
+    experiment: {
+      id: labId,
+      title: "Newton's Second Law Interactive Lab",
+      subject: "Physics",
+      objective: "To verify that the acceleration of an object is directly proportional to net force and inversely proportional to mass (F = ma).",
+      theory: "In this experiment, force and mass are manipulated on a virtual frictionless cart track.",
+      formula: "F = ma",
+      procedure: [
+        "Set the cart mass using the parameters control panel.",
+        "Apply constant force and press Run.",
+        "Record acceleration from the HUD."
+      ]
+    },
+    simulation: {
+      isRunning,
+      parameters: parameters.map(p => ({ name: p.name, value: p.value, unit: p.unit })),
+      derived: { acceleration, unit: "m/s²" },
+      observations: [`Applied Force is ${parameters.find(p => p.id === 'force')?.value || 2.0} N, Cart Mass is ${parameters.find(p => p.id === 'mass')?.value || 1.0} kg.`]
+    },
+    student: {
+      level: "intermediate"
+    }
+  };
+
   return (
     <div className="simulation-page-layout">
       <Navbar />
@@ -89,7 +115,7 @@ const Simulation = () => {
               onChange={handleParameterChange}
             />
             
-            <AIAssistant />
+            <AIAssistant context={simulationContext} />
           </div>
         </div>
       </div>

@@ -25,8 +25,10 @@ const AIAssistant = ({ context = {} }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [speakingId, setSpeakingId] = useState(null);
+  const [isListening, setIsListening] = useState(false);
 
   const messagesEndRef = useRef(null);
+  const recognitionRef = useRef(null);
 
   // Auto-scroll to bottom of conversation
   const scrollToBottom = () => {
@@ -37,6 +39,29 @@ const AIAssistant = ({ context = {} }) => {
     scrollToBottom();
   }, [messages, loading]);
 
+  // Clean up speech recognition & synthesis on unmount
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        recognitionRef.current.abort();
+      }
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  // Helper: Return BCP-47 language code based on selected UI language
+  const getLangCode = (lang) => {
+    switch (lang) {
+      case 'hi': return 'hi-IN';
+      case 'mr': return 'mr-IN';
+      case 'hinglish': return 'en-IN';
+      case 'en':
+      default: return 'en-US';
+    }
+  };
+
   // Transform internal messages array into history payload format expected by backend
   const getHistoryPayload = () => {
     return messages.map(m => ({
@@ -45,7 +70,7 @@ const AIAssistant = ({ context = {} }) => {
     })).slice(-10);
   };
 
-  const handleSend = async (e, textOverride = null) => {
+  const handleSend = async (e, textOverride = null, isVoiceQuestion = false) => {
     if (e) e.preventDefault();
     const query = (textOverride || input).trim();
     if (!query || loading) return;
@@ -53,6 +78,13 @@ const AIAssistant = ({ context = {} }) => {
     // Check if user clicked a Quiz trigger prompt
     if (query.includes('Quiz') || query.includes('quiz') || query.includes('Test my knowledge')) {
       handleRequestQuiz();
+      if (!textOverride) setInput('');
+      return;
+    }
+
+    // Check if user clicked Answer Evaluation trigger prompt
+    if (query.includes('Evaluate') || query.includes('evaluate')) {
+      handleEvaluateAnswer(query);
       if (!textOverride) setInput('');
       return;
     }
@@ -72,24 +104,21 @@ const AIAssistant = ({ context = {} }) => {
     }
 
     const userMsg = { id: Date.now(), sender: 'user', text: query };
-    const updatedMessages = [...messages, userMsg];
-    setMessages(updatedMessages);
+    setMessages(prev => [...prev, userMsg]);
     if (!textOverride) setInput('');
     setLoading(true);
     setError(null);
 
     try {
-      const historyPayload = updatedMessages.map(m => ({
-        role: m.sender === 'ai' ? 'assistant' : 'user',
-        content: m.text
-      })).slice(-10);
+      const historyPayload = getHistoryPayload();
 
       const res = await askAIAssistant(query, context, historyPayload, language);
 
       if (res && res.success && res.data) {
         const aiData = res.data;
+        const newMsgId = Date.now() + 1;
         const aiMsg = {
-          id: Date.now() + 1,
+          id: newMsgId,
           sender: 'ai',
           text: aiData.reply || 'I am ready to help with your lab experiment.',
           suggestedPrompts: aiData.suggestedPrompts || [],
@@ -97,6 +126,13 @@ const AIAssistant = ({ context = {} }) => {
           relatedConcept: aiData.relatedConcept || null
         };
         setMessages(prev => [...prev, aiMsg]);
+
+        // If question was asked via microphone, automatically read response aloud!
+        if (isVoiceQuestion && aiMsg.voiceText) {
+          setTimeout(() => {
+            handleSpeak(newMsgId, aiMsg.voiceText);
+          }, 300);
+        }
       } else {
         const errorMsg = (res && res.error) ? res.error : 'Unable to connect to AI Assistant.';
         setError(errorMsg);
@@ -118,8 +154,7 @@ const AIAssistant = ({ context = {} }) => {
       text: `[Requested Hint - Level ${hintLevel}]`
     };
 
-    const updatedMessages = [...messages, userHintMsg];
-    setMessages(updatedMessages);
+    setMessages(prev => [...prev, userHintMsg]);
     setLoading(true);
     setError(null);
 
@@ -143,15 +178,13 @@ const AIAssistant = ({ context = {} }) => {
           level: hintData.level
         };
         setMessages(prev => [...prev, aiMsg]);
-
-        // Advance to next progressive hint level (1 -> 2 -> 3 -> 4 -> 1)
-        setHintLevel(prev => (prev >= 4 ? 1 : prev + 1));
+        if (hintLevel < 4) setHintLevel(prev => prev + 1);
       } else {
-        setError((res && res.error) ? res.error : 'Failed to retrieve hint.');
+        setError((res && res.error) ? res.error : 'Failed to fetch hint.');
       }
     } catch (err) {
       console.error('[ViksitAI] Hint UI Error:', err);
-      setError(err.message || 'Error fetching hint.');
+      setError(err.message || 'Error requesting hint.');
     } finally {
       setLoading(false);
     }
@@ -163,7 +196,7 @@ const AIAssistant = ({ context = {} }) => {
     const userQuizMsg = {
       id: Date.now(),
       sender: 'user',
-      text: '📝 Generating an AI Quiz for this lab...'
+      text: '📝 Requesting an AI Quiz...'
     };
 
     setMessages(prev => [...prev, userQuizMsg]);
@@ -171,38 +204,86 @@ const AIAssistant = ({ context = {} }) => {
     setError(null);
 
     try {
-      const res = await generateQuiz(
-        context.experiment || {},
-        context.simulation || {},
-        { difficulty: 'medium', questionCount: 3, questionTypes: ['mcq', 'true_false'] },
-        language
-      );
+      const res = await generateQuiz('medium', 2, context.experiment || {}, context.simulation || {}, language);
 
       if (res && res.success && res.data) {
         const quizData = res.data;
-        const formattedQuestions = (quizData.questions || []).map((q, idx) =>
-          `**Q${idx + 1} (${q.type.toUpperCase()})**: ${q.question}\nOptions: ${q.options.join(', ')}`
-        ).join('\n\n');
+        const questionsList = quizData.questions || [];
+
+        let quizFormattedText = `📝 **AI Quiz (${quizData.difficulty || 'medium'} difficulty)**\n\n`;
+        questionsList.forEach((q, idx) => {
+          quizFormattedText += `**Q${idx + 1}**: ${q.question}\n`;
+          if (q.options && q.options.length > 0) {
+            quizFormattedText += `   Options: ${q.options.join(', ')}\n`;
+          }
+          quizFormattedText += `   *Concept*: ${q.concept || 'Physics'}\n\n`;
+        });
+        quizFormattedText += `*Type your answer below (e.g. "Evaluate: Q1 option 3" or "Answer: True")*`;
 
         const aiMsg = {
           id: Date.now() + 1,
           sender: 'ai',
-          text: `📝 **AI Generated Quiz (${quizData.experimentTitle || 'Lab'})**:\n\n${formattedQuestions}`,
-          suggestedPrompts: [
-            'Evaluate Q1',
-            'Give me another quiz',
-            'Explain Newton laws again'
-          ],
-          voiceText: `Generated a ${quizData.questionCount} question quiz for ${quizData.experimentTitle || 'this experiment'}.`,
-          isQuiz: true
+          text: quizFormattedText,
+          suggestedPrompts: questionsList.length > 0 ? [
+            `Evaluate: Q1 is ${questionsList[0]?.correctAnswer || 'correct'}`,
+            'Give me another quiz question',
+            'Explain the theory behind this quiz'
+          ] : ['Request another quiz'],
+          voiceText: `Quiz generated with ${questionsList.length} questions. First question: ${questionsList[0]?.question || ''}`
         };
         setMessages(prev => [...prev, aiMsg]);
       } else {
-        setError((res && res.error) ? res.error : 'Failed to generate AI quiz.');
+        setError((res && res.error) ? res.error : 'Failed to generate quiz.');
       }
     } catch (err) {
       console.error('[ViksitAI] Quiz UI Error:', err);
       setError(err.message || 'Error generating quiz.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEvaluateAnswer = async (queryText) => {
+    if (loading) return;
+
+    setLoading(true);
+    setError(null);
+
+    const mockQuestion = {
+      question: "Under Newton's Second Law, if net force is doubled while mass is constant, what happens to acceleration?",
+      type: 'mcq',
+      options: ['It is halved', 'It remains constant', 'It is doubled', 'It is quadrupled'],
+      correctAnswer: 'It is doubled',
+      concept: "Newton's Second Law"
+    };
+
+    try {
+      const res = await evaluateAnswer(mockQuestion, queryText, language);
+
+      if (res && res.success && res.data) {
+        const evalData = res.data;
+        const evalSummary = evalData.correct
+          ? `✅ **Correct!** (Score: ${evalData.score}/1)\n\n${evalData.feedback}`
+          : `❌ **Needs Review** (Score: ${evalData.score}/1)\n\n${evalData.feedback}\n\n💡 *Concept Gap*: ${evalData.conceptGap || 'Re-verify formula F = ma'}\n*Hint*: ${evalData.hint || 'Check mass and force relationship'}`;
+
+        const aiMsg = {
+          id: Date.now() + 1,
+          sender: 'ai',
+          text: evalSummary,
+          suggestedPrompts: [
+            'Give me another quiz question',
+            'Explain this formula again',
+            '📄 Generate Lab Report'
+          ],
+          voiceText: evalData.voiceText || evalData.feedback || ''
+        };
+        setMessages(prev => [...prev, aiMsg]);
+      } else {
+        setError((res && res.error) ? res.error : 'Failed to evaluate quiz answer.');
+      }
+    } catch (err) {
+      console.error('[ViksitAI] Evaluation UI Error:', err);
+      setError(err.message || 'Error evaluating quiz answer.');
     } finally {
       setLoading(false);
     }
@@ -232,10 +313,10 @@ const AIAssistant = ({ context = {} }) => {
       if (res && res.success && res.data) {
         const perfData = res.data;
         const textSummary = `📊 **AI Performance Analysis**:\n${perfData.summary}\n\n` +
-          `💪 **Strengths**: ${perfData.strengths.join(', ') || 'Keep practicing!'}\n` +
-          `🎯 **Focus Topics**: ${perfData.weakTopics.join(', ') || 'All topics on track!'}\n` +
+          `💪 **Strengths**: ${perfData.strengths?.join(', ') || 'Keep practicing!'}\n` +
+          `🎯 **Focus Topics**: ${perfData.weakTopics?.join(', ') || 'All topics on track!'}\n` +
           `📈 **Trend**: ${perfData.trend?.status || 'Active'} — ${perfData.trend?.evidence || ''}\n\n` +
-          `✨ *${perfData.encouragement}*`;
+          `✨ *${perfData.encouragement || ''}*`;
 
         const aiMsg = {
           id: Date.now() + 1,
@@ -287,9 +368,9 @@ const AIAssistant = ({ context = {} }) => {
           `**Objective**: ${report.objective}\n\n` +
           `**Theory**: ${report.theory}\n\n` +
           `**Formula**: ${report.formula}\n\n` +
-          `**Parameters Used**:\n${report.parameters.map(p => `  • ${p}`).join('\n')}\n\n` +
-          `**Observations**:\n${report.observations.map(o => `  • ${o}`).join('\n')}\n\n` +
-          `**Calculations**:\n${report.calculations.map(c => `  • ${c}`).join('\n')}\n\n` +
+          `**Parameters Used**:\n${report.parameters?.map(p => `  • ${p}`).join('\n') || ''}\n\n` +
+          `**Observations**:\n${report.observations?.map(o => `  • ${o}`).join('\n') || ''}\n\n` +
+          `**Calculations**:\n${report.calculations?.map(c => `  • ${c}`).join('\n') || ''}\n\n` +
           `**Conclusion**: ${report.conclusion}`;
 
         const aiMsg = {
@@ -315,6 +396,105 @@ const AIAssistant = ({ context = {} }) => {
     }
   };
 
+  const [permissionState, setPermissionState] = useState('unknown');
+
+  // Check initial microphone permission state if query API is available
+  useEffect(() => {
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'microphone' })
+        .then(result => {
+          setPermissionState(result.state);
+          result.onchange = () => setPermissionState(result.state);
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  // Web Speech API Microphone Recognition Handler
+  const toggleListening = async () => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setError('Voice input is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+
+    if (isListening) {
+      if (recognitionRef.current) {
+        recognitionRef.current.stop();
+      }
+      setIsListening(false);
+      return;
+    }
+
+    if (permissionState === 'denied') {
+      setError('Microphone permission is blocked by browser. Please click the lock/tune icon near the URL bar to allow microphone access for localhost.');
+      return;
+    }
+
+    // Explicitly request media permission to trigger browser permission modal if prompt
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach(track => track.stop());
+        setPermissionState('granted');
+      } catch (err) {
+        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+          setPermissionState('denied');
+          setError('Microphone permission was not allowed. Click the lock/tune icon in your browser address bar to grant access for localhost.');
+          return;
+        }
+      }
+    }
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognitionRef.current = recognition;
+      recognition.continuous = false;
+      recognition.interimResults = false;
+      recognition.lang = getLangCode(language);
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setError(null);
+      };
+
+      recognition.onresult = (event) => {
+        const transcript = event.results[0][0].transcript;
+        if (transcript) {
+          setInput(transcript);
+          setIsListening(false);
+          // Automatically send recognized question and auto-speak response
+          handleSend(null, transcript, true);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        console.warn('[ViksitAI] Speech Recognition Error:', event.error);
+        setIsListening(false);
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          setPermissionState('denied');
+          setError('Microphone permission blocked by browser. Click the lock icon near your browser address bar to allow microphone for http://localhost:5177.');
+        } else if (event.error === 'no-speech') {
+          // Reset silently
+        } else {
+          setError(`Voice input notice: ${event.error}`);
+        }
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+      };
+
+      recognition.start();
+    } catch (err) {
+      console.error('[ViksitAI] Failed to start microphone:', err);
+      setIsListening(false);
+      setError('Microphone access notice: ' + (err.message || 'Please check browser settings.'));
+    }
+  };
+
+  // Text-to-Speech Output Handler
   const handleSpeak = (msgId, textToSpeak) => {
     if (!('speechSynthesis' in window)) {
       alert('Text-to-speech is not supported in your browser.');
@@ -328,13 +508,18 @@ const AIAssistant = ({ context = {} }) => {
     }
 
     window.speechSynthesis.cancel();
-    const cleanText = textToSpeak || '';
+    const cleanText = (textToSpeak || '').replace(/[*#`$\\]/g, '');
     const utterance = new SpeechSynthesisUtterance(cleanText);
 
-    // Set voice language based on current selection
-    if (language === 'hi') utterance.lang = 'hi-IN';
-    else if (language === 'mr') utterance.lang = 'mr-IN';
-    else utterance.lang = 'en-US';
+    utterance.lang = getLangCode(language);
+
+    // Pick best matching voice for selected language if available
+    const voices = window.speechSynthesis.getVoices();
+    const targetLang = getLangCode(language);
+    const matchedVoice = voices.find(v => v.lang === targetLang || v.lang.startsWith(targetLang.split('-')[0]));
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
+    }
 
     utterance.onend = () => setSpeakingId(null);
     utterance.onerror = () => setSpeakingId(null);
@@ -345,9 +530,11 @@ const AIAssistant = ({ context = {} }) => {
 
   return (
     <div className="ai-assistant">
-      <div className="ai-assistant-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="ai-assistant-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
         <h4 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           🤖 ViksitAI Lab Guide
+          {isListening && <span style={{ fontSize: '0.75rem', color: '#ef4444', fontWeight: 'bold' }}>🔴 Listening...</span>}
+          {speakingId && <span style={{ fontSize: '0.75rem', color: '#00e1d9', fontWeight: 'bold' }}>🔊 Speaking...</span>}
         </h4>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <select
@@ -384,7 +571,19 @@ const AIAssistant = ({ context = {} }) => {
                 <button
                   type="button"
                   onClick={() => handleSpeak(msg.id, msg.voiceText)}
-                  style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.85rem', opacity: 0.8 }}
+                  style={{
+                    background: speakingId === msg.id ? 'rgba(239, 68, 68, 0.2)' : 'rgba(0, 225, 217, 0.15)',
+                    border: speakingId === msg.id ? '1px solid #ef4444' : '1px solid #00e1d9',
+                    color: speakingId === msg.id ? '#f87171' : '#00e1d9',
+                    borderRadius: '6px',
+                    padding: '0.2rem 0.55rem',
+                    cursor: 'pointer',
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.25rem'
+                  }}
                   title="Read aloud"
                 >
                   {speakingId === msg.id ? '🔊 Stop' : '🔈 Listen'}
@@ -438,16 +637,56 @@ const AIAssistant = ({ context = {} }) => {
         <div ref={messagesEndRef} />
       </div>
 
-      <form className="ai-assistant-input-row" onSubmit={(e) => handleSend(e)}>
+      <form className="ai-assistant-input-row" onSubmit={(e) => handleSend(e)} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
         <input 
           type="text" 
-          placeholder={language === 'hi' ? 'सवाल पूछें...' : language === 'mr' ? 'प्रश्न विचारा...' : 'Ask about formula, hypothesis...'} 
+          placeholder={isListening ? 'Listening...' : language === 'hi' ? 'सवाल पूछें...' : language === 'mr' ? 'प्रश्न विचारा...' : 'Ask about formula, hypothesis...'} 
           value={input} 
           onChange={(e) => setInput(e.target.value)} 
           className="form-control"
-          disabled={loading}
+          disabled={loading || isListening}
+          style={{ flex: 1 }}
         />
-        <Button type="submit" variant="primary" disabled={loading || !input.trim()}>
+        <button
+          type="button"
+          onClick={toggleListening}
+          disabled={loading}
+          style={{
+            background: isListening
+              ? '#ef4444'
+              : permissionState === 'denied'
+              ? 'rgba(239, 68, 68, 0.2)'
+              : 'rgba(0, 225, 217, 0.2)',
+            border: isListening
+              ? '1px solid #dc2626'
+              : permissionState === 'denied'
+              ? '1px solid #ef4444'
+              : '1px solid #00e1d9',
+            color: permissionState === 'denied' ? '#f87171' : '#ffffff',
+            borderRadius: '8px',
+            padding: '0.45rem 0.75rem',
+            cursor: 'pointer',
+            fontWeight: 600,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '0.3rem',
+            fontSize: '0.85rem'
+          }}
+          title={
+            permissionState === 'denied'
+              ? 'Microphone blocked — Click lock icon near URL bar to allow microphone'
+              : isListening
+              ? 'Click to stop listening'
+              : 'Click to speak question'
+          }
+        >
+          {isListening
+            ? '🔴 Listening...'
+            : permissionState === 'denied'
+            ? '🎙️ Mic Blocked'
+            : '🎙️ Speak'}
+        </button>
+        <Button type="submit" variant="primary" disabled={loading || !input.trim() || isListening}>
           {loading ? '...' : 'Send'}
         </Button>
       </form>

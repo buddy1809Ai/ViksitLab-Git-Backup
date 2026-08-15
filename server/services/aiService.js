@@ -9,8 +9,8 @@ import { ApiError } from '../utils/ApiError.js';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 // Model names are configurable via .env for easy swapping
-const FLASH_MODEL_NAME = process.env.GEMINI_FLASH_MODEL || 'gemini-3.6-flash';
-const PRO_MODEL_NAME   = process.env.GEMINI_PRO_MODEL   || 'gemini-3.6-flash';
+const FLASH_MODEL_NAME = process.env.GEMINI_FLASH_MODEL || 'gemini-3.5-flash';
+const PRO_MODEL_NAME   = process.env.GEMINI_PRO_MODEL   || 'gemini-3.5-flash';
 
 let flashModel = null; // Used for: chat, hints, quiz, evaluation
 let proModel   = null; // Used for: performance analysis, lab report generation
@@ -28,15 +28,48 @@ if (GEMINI_API_KEY) {
   );
 }
 
+// Exponential Backoff Retry Helper for transient Gemini API errors (503 Service Unavailable, 429 Rate Limit)
+const generateWithRetry = async (model, prompt, maxRetries = 2, initialDelayMs = 800) => {
+  let attempt = 0;
+  let delay = initialDelayMs;
+
+  while (true) {
+    try {
+      return await model.generateContent(prompt);
+    } catch (error) {
+      attempt++;
+      const msg = error.message || '';
+      const isTransient = (
+        msg.includes('503') ||
+        msg.includes('429') ||
+        msg.includes('Service Unavailable') ||
+        msg.includes('Too Many Requests') ||
+        msg.includes('overloaded') ||
+        msg.includes('high demand') ||
+        msg.includes('resource exhausted') ||
+        msg.includes('FETCH_ERROR')
+      );
+
+      if (isTransient && attempt <= maxRetries) {
+        console.warn(`[ViksitAI] Gemini API transient response (${msg.slice(0, 100)}...). Retrying attempt ${attempt}/${maxRetries} in ${delay}ms...`);
+        await new Promise(r => setTimeout(r, delay));
+        delay *= 2;
+      } else {
+        throw error;
+      }
+    }
+  }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Language Instructions
 // Maps the incoming language code to a directive injected into the system prompt.
 // ─────────────────────────────────────────────────────────────────────────────
 const LANGUAGE_INSTRUCTIONS = {
-  en:       'Respond in clear, formal English suitable for high school and college students.',
-  hi:       'पूरी तरह हिंदी में उत्तर दें। NCERT/CBSE पाठ्यक्रम के अनुसार सरल और वैज्ञानिक भाषा का उपयोग करें।',
-  mr:       'संपूर्ण उत्तर मराठीत द्या। महाराष्ट्र राज्य मंडळाच्या अभ्यासक्रमानुसार सोपी, अचूक आणि वैज्ञानिक भाषा वापरा.',
-  hinglish: 'Hinglish mein jawab do — Hindi aur English mix karke. Casual tone rakho lekin scientifically accurate raho.',
+  en:       'Respond entirely in clear, formal English suitable for science students.',
+  hi:       'पूरी तरह हिंदी (देवनागरी) में उत्तर दें। वैज्ञानिक सूत्रों और इकाइयों (F=ma, N, kg, m/s²) को अपरिवर्तित रखें।',
+  mr:       'संपूर्ण उत्तर मराठीत (देवनागरी) द्या। वैज्ञानिक सूत्रे आणि एकके (F=ma, N, kg, m/s²) जशीच्या तशी ठेवा.',
+  hinglish: 'Respond strictly in natural Hinglish using Roman Hindi mixed with English scientific terminology (e.g. "Is experiment mein acceleration Force ke directly proportional hai...").',
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -137,20 +170,94 @@ const extractJSON = (raw) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Fallback Response Builders
 // ─────────────────────────────────────────────────────────────────────────────
-const fallbackChatResponse = (language = 'en') => ({
-  type:            'chat',
-  reply:           'I am your ViksitLab AI Assistant. The AI service is being set up — please ask your administrator to configure the GEMINI_API_KEY.',
-  confidence:      'low',
-  relatedConcept:  null,
-  suggestedPrompts: [
-    'What is the formula for this experiment?',
-    'Can you explain the theory?',
-    'Give me a hint for the current step.',
-  ],
-  voiceText:   'I am your ViksitLab AI Assistant. The AI service is being set up.',
-  language,
-  isFallback:  true,
-});
+const fallbackChatResponse = (message = '', context = {}, language = 'en') => {
+  const { experiment, simulation } = context || {};
+  const expTitle = experiment?.title || "Newton's Second Law Interactive Lab";
+  const formula = experiment?.formula || 'F = m * a';
+  const theory = experiment?.theory || 'Acceleration is directly proportional to net force and inversely proportional to mass.';
+
+  let forceVal = '4';
+  let massVal = '1';
+  let accelVal = '4';
+
+  if (simulation && Array.isArray(simulation.parameters)) {
+    const fParam = simulation.parameters.find(p => p.name && (p.name.includes('Force') || p.name.includes('force')));
+    const mParam = simulation.parameters.find(p => p.name && (p.name.includes('Mass') || p.name.includes('mass')));
+    if (fParam) forceVal = String(fParam.value);
+    if (mParam) massVal = String(mParam.value);
+  }
+  if (simulation && simulation.derived && simulation.derived.acceleration != null) {
+    accelVal = String(simulation.derived.acceleration);
+  } else if (parseFloat(massVal) > 0) {
+    accelVal = (parseFloat(forceVal) / parseFloat(massVal)).toFixed(1);
+  }
+
+  const msgLower = (message || '').toLowerCase();
+  let reply = '';
+
+  if (msgLower.includes('formula') || msgLower.includes('equation') || msgLower.includes('सूत्र')) {
+    if (language === 'hi') {
+      reply = `${expTitle} का मुख्य सूत्र ${formula} है। वर्तमान लाइव सिमुलेशन में: बल = ${forceVal} N और द्रव्यमान = ${massVal} kg होने पर त्वरण = ${accelVal} m/s² प्राप्त होता है।`;
+    } else if (language === 'mr') {
+      reply = `${expTitle} साठी मुख्य सूत्र ${formula} आहे. सध्याच्या लाइव्ह सिम्युलेशनमध्ये: बल = ${forceVal} N आणि वस्तुमान = ${massVal} kg असताना त्वरण = ${accelVal} m/s² येते.`;
+    } else if (language === 'hinglish') {
+      reply = `${expTitle} ke liye main formula ${formula} hai. Current live simulation mein: Force = ${forceVal} N aur Mass = ${massVal} kg hone par Acceleration = ${accelVal} m/s² hota hai.`;
+    } else {
+      reply = `For ${expTitle}, the governing formula is ${formula}. In your current live simulation with Force = ${forceVal} N and Mass = ${massVal} kg, the calculated Acceleration is ${accelVal} m/s².`;
+    }
+  } else if (msgLower.includes('theory') || msgLower.includes('explain') || msgLower.includes('सिद्धांत') || msgLower.includes('स्पष्टीकरण')) {
+    if (language === 'hi') {
+      reply = `${expTitle} का सिद्धांत: ${theory} आपकी लाइव लैब स्थिति: बल = ${forceVal} N, द्रव्यमान = ${massVal} kg ➔ त्वरण = ${accelVal} m/s²।`;
+    } else if (language === 'mr') {
+      reply = `${expTitle} चे तत्व: ${theory} तुमची लाइव्ह लॅब स्थिती: बल = ${forceVal} N, वस्तुमान = ${massVal} kg ➔ त्वरण = ${accelVal} m/s²।`;
+    } else if (language === 'hinglish') {
+      reply = `${expTitle} ka theory: ${theory} Aapka current lab setup: Force = ${forceVal} N, Mass = ${massVal} kg ➔ Acceleration = ${accelVal} m/s².`;
+    } else {
+      reply = `${expTitle} Theory: ${theory} In your active setup with Force = ${forceVal} N and Mass = ${massVal} kg, the resulting Acceleration is ${accelVal} m/s².`;
+    }
+  } else if (msgLower.includes('mass') || msgLower.includes('force') || msgLower.includes('acceleration') || msgLower.includes('बल') || msgLower.includes('त्वरण')) {
+    if (language === 'hi') {
+      reply = `न्यूटन के दूसरे नियम के अनुसार (F = ma), द्रव्यमान समान रहने पर बल बढ़ाने से त्वरण बढ़ता है। वर्तमान में Force = ${forceVal} N और Mass = ${massVal} kg से Acceleration = ${accelVal} m/s² है।`;
+    } else if (language === 'mr') {
+      reply = `न्यूटनच्या दुसऱ्या नियमानुसार (F = ma), वस्तुमान स्थिर असताना बल वाढवल्यास त्वरण वाढते. सध्याच्या सेटअपमध्ये Force = ${forceVal} N आणि Mass = ${massVal} kg असल्यामुळे Acceleration = ${accelVal} m/s² आहे.`;
+    } else if (language === 'hinglish') {
+      reply = `Newton's Second Law ke according (F = ma), mass constant rahe toh force badhane se acceleration badhta hai. Current setup mein Force = ${forceVal} N aur Mass = ${massVal} kg par Acceleration = ${accelVal} m/s² hai.`;
+    } else {
+      reply = `According to Newton's Second Law (F = ma), acceleration increases proportionally with net force when mass is constant. Current lab values: Force = ${forceVal} N, Mass = ${massVal} kg ➔ Acceleration = ${accelVal} m/s².`;
+    }
+  } else if (!message || message.trim() === '') {
+    reply = `Hello! I am your ViksitLab AI Assistant. Ask me anything about ${expTitle}, click "💡 Get Hint" for guidance, request a Quiz, or generate a Lab Report.`;
+  } else {
+    if (language === 'hi') {
+      reply = `आपके प्रश्न "${message}" का उत्तर: ${expTitle} में ${formula} सिद्धांत लागू होता है। वर्तमान सिमुलेशन में बल ${forceVal} N और द्रव्यमान ${massVal} kg होने पर त्वरण ${accelVal} m/s² है।`;
+    } else if (language === 'mr') {
+      reply = `तुमच्या प्रश्नाचे "${message}" उत्तर: ${expTitle} मध्ये ${formula} तत्व लागू होते. सध्या बल ${forceVal} N आणि वस्तुमान ${massVal} kg असताना त्वरण ${accelVal} m/s² आहे.`;
+    } else if (language === 'hinglish') {
+      reply = `Aapke question "${message}" ke liye: ${expTitle} mein ${formula} apply hota hai. Currently Force ${forceVal} N aur Mass ${massVal} kg par Acceleration ${accelVal} m/s² hai.`;
+    } else {
+      reply = `Regarding your query "${message}": In ${expTitle}, the principle ${formula} applies. Based on your active parameters (Force = ${forceVal} N, Mass = ${massVal} kg), the current Acceleration is ${accelVal} m/s².`;
+    }
+  }
+
+  const voiceText = reply.replace(/[*#`$\\]/g, '');
+
+  return {
+    type: 'chat',
+    reply,
+    confidence: 'medium',
+    relatedConcept: expTitle,
+    suggestedPrompts: [
+      'What formula applies here?',
+      'How does mass affect acceleration?',
+      'Give me a hint for the current step.',
+      '📝 Test my knowledge with a Quiz',
+      '📄 Generate Lab Report'
+    ],
+    voiceText,
+    language,
+    isFallback: true,
+  };
+};
 
 const fallbackHintResponse = (level = 1, language = 'en') => {
   const hintsByLevel = {
@@ -483,7 +590,7 @@ const fallbackLabReportResponse = (experiment = {}, simulation = {}, student = {
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateChatResponse = async (message, context = {}, history = [], language = 'en') => {
   if (!flashModel) {
-    return fallbackChatResponse(language);
+    return fallbackChatResponse(message, context, language);
   }
 
   const { experiment, simulation, student } = context;
@@ -516,7 +623,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await flashModel.generateContent(fullPrompt);
+    const result = await generateWithRetry(flashModel, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
@@ -546,7 +653,7 @@ ${outputSchema}`;
     };
   } catch (error) {
     console.error('[ViksitAI] Gemini chat error:', error.message);
-    return fallbackChatResponse(language);
+    return fallbackChatResponse(message, context, language);
   }
 };
 
@@ -594,7 +701,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await flashModel.generateContent(fullPrompt);
+    const result = await generateWithRetry(flashModel, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
@@ -688,7 +795,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await flashModel.generateContent(fullPrompt);
+    const result = await generateWithRetry(flashModel, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
@@ -775,7 +882,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await flashModel.generateContent(fullPrompt);
+    const result = await generateWithRetry(flashModel, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
@@ -895,7 +1002,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await modelToUse.generateContent(fullPrompt);
+    const result = await generateWithRetry(modelToUse, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
@@ -987,7 +1094,7 @@ Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown
 ${outputSchema}`;
 
   try {
-    const result = await modelToUse.generateContent(fullPrompt);
+    const result = await generateWithRetry(modelToUse, fullPrompt);
     const raw    = result.response.text();
 
     let parsed;
