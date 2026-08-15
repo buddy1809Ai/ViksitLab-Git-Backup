@@ -29,33 +29,35 @@ const Experiments = () => {
   };
 
   return (
-    <div className="experiments-layout">
+    <div className="flex flex-col min-h-screen">
       <Navbar />
-      <div className="experiments-container">
-        <header className="experiments-header">
-          <h2>Virtual Labs Sandbox</h2>
-          <div className="filters-row">
-            <input 
-              type="text" 
-              placeholder="Search by experiment name..." 
-              className="form-control search-input" 
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <select 
-              className="form-control filter-select"
-              value={selectedSubject}
-              onChange={(e) => setSelectedSubject(e.target.value)}
-            >
-              <option value="all">All Subjects</option>
-              <option value="physics">Physics</option>
-              <option value="chemistry">Chemistry</option>
-              <option value="biology">Biology</option>
-            </select>
+      <div className="max-w-[1200px] w-[90%] mx-auto my-12 flex-1">
+        <header className="mb-12 flex justify-between items-end flex-wrap gap-4">
+          <div>
+            <h2 className="text-3.5xl font-bold tracking-tight text-slate-900 dark:text-slate-50">Virtual Labs Sandbox</h2>
+            <div className="flex gap-4 flex-wrap w-full mt-6">
+              <input 
+                type="text" 
+                placeholder="Search by experiment name..." 
+                className="flex-[2] min-w-[250px] px-4 py-3 bg-slate-50/50 dark:bg-slate-950/60 border border-slate-200 dark:border-blue-500/15 rounded-lg text-slate-900 dark:text-slate-50 text-sm outline-none focus:border-blue-500 dark:focus:border-cyan-400 focus:ring-1 focus:ring-blue-500/20 dark:focus:ring-cyan-400/20" 
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <select 
+                className="flex-[1] min-w-[150px] px-4 py-3 bg-slate-50/50 dark:bg-slate-950/60 border border-slate-200 dark:border-blue-500/15 rounded-lg text-slate-500 dark:text-slate-400 text-sm outline-none focus:border-blue-500 dark:focus:border-cyan-400 focus:ring-1 focus:ring-blue-500/20 dark:focus:ring-cyan-400/20"
+                value={selectedSubject}
+                onChange={(e) => setSelectedSubject(e.target.value)}
+              >
+                <option value="all">All Subjects</option>
+                <option value="physics">Physics</option>
+                <option value="chemistry">Chemistry</option>
+                <option value="biology">Biology</option>
+              </select>
+            </div>
           </div>
         </header>
 
-        <div className="experiments-grid">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
           {filteredExperiments.map((exp) => (
             <ExperimentCard 
               key={exp.id}
@@ -68,7 +70,7 @@ const Experiments = () => {
             />
           ))}
           {filteredExperiments.length === 0 && (
-            <div className="no-results card">
+            <div className="col-span-full text-center p-12 bg-white/80 dark:bg-slate-900/65 border border-slate-200 dark:border-blue-500/15 backdrop-blur-xl rounded-[20px] text-slate-500 dark:text-slate-400">
               <p>No interactive labs match your filters.</p>
             </div>
           )}

@@ -11,12 +11,12 @@ const Login = () => {
   };
 
   return (
-    <div className="auth-page-layout">
+    <div className="flex flex-col min-h-screen">
       <Navbar />
-      <div className="auth-wrapper">
+      <div className="w-[90%] max-w-[450px] mx-auto my-20">
         <LoginForm onSubmit={handleLoginSubmit} />
-        <p className="auth-redirect">
-          New to ViksitLab? <a href="/signup">Create an account</a>
+        <p className="text-center mt-6 text-slate-500 text-sm">
+          New to ViksitLab? <a href="/signup" className="text-primary-cyan font-semibold hover:underline">Create an account</a>
         </p>
       </div>
       <Footer />

@@ -14,12 +14,12 @@ const Signup = () => {
   };
 
   return (
-    <div className="auth-page-layout">
+    <div className="flex flex-col min-h-screen">
       <Navbar />
-      <div className="auth-wrapper">
+      <div className="w-[90%] max-w-[450px] mx-auto my-20">
         <SignupForm onSubmit={handleSignupSubmit} />
-        <p className="auth-redirect">
-          Already registered? <a href="/login">Sign In</a>
+        <p className="text-center mt-6 text-slate-500 text-sm">
+          Already registered? <a href="/login" className="text-primary-cyan font-semibold hover:underline">Sign In</a>
         </p>
       </div>
       <Footer />
