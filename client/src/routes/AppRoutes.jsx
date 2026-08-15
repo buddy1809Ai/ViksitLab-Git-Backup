@@ -12,6 +12,7 @@ import Result from '../pages/student/Result';
 import Progress from '../pages/student/Progress';
 import TeacherDashboard from '../pages/teacher/TeacherDashboard';
 import ManageLabs from '../pages/teacher/ManageLabs';
+import Playground from '../pages/student/Playground';
 
 const AppRoutes = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname);
@@ -34,25 +35,25 @@ const AppRoutes = () => {
   if (currentPath === '/signup') {
     return <Signup />;
   }
-  if (currentPath === '/student/dashboard') {
+  if (currentPath === '/student/dashboard' || currentPath === '/dashboard') {
     return <StudentDashboard />;
   }
   if (currentPath === '/subjects') {
     return <Subjects />;
   }
-  if (currentPath === '/student/experiments') {
+  if (currentPath === '/student/experiments' || currentPath === '/experiments') {
     return <Experiments />;
   }
   if (currentPath.startsWith('/student/experiments/')) {
     return <ExperimentDetails />;
   }
-  if (currentPath === '/student/simulation') {
+  if (currentPath === '/student/simulation' || currentPath === '/simulation') {
     return <Simulation />;
   }
-  if (currentPath === '/student/quiz') {
+  if (currentPath === '/student/quiz' || currentPath === '/quiz') {
     return <Quiz />;
   }
-  if (currentPath === '/student/result') {
+  if (currentPath === '/student/result' || currentPath === '/result') {
     return <Result />;
   }
   if (currentPath === '/progress') {
@@ -63,6 +64,23 @@ const AppRoutes = () => {
   }
   if (currentPath === '/teacher/manage-labs') {
     return <ManageLabs />;
+  }
+
+  // ── Playground & Direct Section Routes ──
+  if (currentPath === '/playground' || currentPath === '/playground/chat' || currentPath === '/chat' || currentPath === '/ai-chat') {
+    return <Playground tab="chat" />;
+  }
+  if (currentPath === '/playground/experiments') {
+    return <Playground tab="experiments" />;
+  }
+  if (currentPath === '/playground/leaderboard' || currentPath === '/leaderboard') {
+    return <Playground tab="leaderboard" />;
+  }
+  if (currentPath === '/playground/achievements' || currentPath === '/achievements') {
+    return <Playground tab="achievements" />;
+  }
+  if (currentPath === '/playground/profile' || currentPath === '/profile') {
+    return <Playground tab="profile" />;
   }
 
   return (
