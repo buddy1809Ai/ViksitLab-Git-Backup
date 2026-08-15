@@ -39,22 +39,24 @@ const TeacherDashboard = () => {
   };
 
   return (
-    <div className="teacher-dashboard-layout">
+    <div className="flex flex-col min-h-screen">
       <Navbar />
-      <div className="teacher-dashboard-container">
-        <header className="teacher-dashboard-header">
-          <h2>Teacher Dashboard</h2>
-          <p>Analyze classroom activity, grading reports, and 3D simulation access metrics.</p>
+      <div className="max-w-[1200px] w-[90%] mx-auto my-12 flex-1">
+        <header className="mb-12 flex justify-between items-end flex-wrap gap-4">
+          <div>
+            <h2 className="text-3.5xl font-bold tracking-tight text-slate-900 dark:text-slate-50">Teacher Dashboard</h2>
+            <p className="text-slate-500 dark:text-slate-400 text-[1.05rem] mt-2">Analyze classroom activity, grading reports, and 3D simulation access metrics.</p>
+          </div>
         </header>
 
-        <div className="analytics-grid">
+        <div className="grid grid-cols-1 lg:grid-cols-[2fr_1.5fr] gap-8 mb-12">
           <AnalyticsCard title="Subject Performance Avg" type="bar" data={classPerformanceData} />
           <AnalyticsCard title="Active Statistics" type="stat" data={summaryStats} />
         </div>
 
-        <section className="teacher-section">
-          <h3>My Virtual Classrooms</h3>
-          <div className="labs-grid">
+        <section className="mb-14">
+          <h3 className="text-xl font-bold text-slate-900 dark:text-slate-50 mb-6">My Virtual Classrooms</h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
             {labs.map((lab, idx) => (
               <LabCard 
                 key={idx}
@@ -68,8 +70,8 @@ const TeacherDashboard = () => {
           </div>
         </section>
 
-        <section className="teacher-section card">
-          <h3>Student Performance Registry</h3>
+        <section className="mb-14 bg-white/80 dark:bg-slate-900/65 border border-slate-200 dark:border-blue-500/15 backdrop-blur-xl rounded-[20px] p-6 shadow-[0_8px_32px_0_rgba(59,130,246,0.04)] dark:shadow-[0_8px_32px_0_rgba(59,130,246,0.08)]">
+          <h3 className="text-xl font-bold text-slate-900 dark:text-slate-50 mb-6">Student Performance Registry</h3>
           <StudentTable students={students} onViewProgress={handleViewProgress} />
         </section>
       </div>

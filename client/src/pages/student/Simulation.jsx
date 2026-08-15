@@ -6,6 +6,7 @@ import ControlPanel from '../../components/simulation/ControlPanel';
 import SimulationControls from '../../components/simulation/SimulationControls';
 import AIAssistant from '../../components/ai/AIAssistant';
 import ARViewer from '../../components/ar/ARViewer';
+import { Sparkles, ArrowRight, Activity, Cpu } from 'lucide-react';
 
 const Simulation = () => {
   const params = new URLSearchParams(window.location.search);
@@ -43,35 +44,70 @@ const Simulation = () => {
   };
 
   const handleSaveState = () => {
-    alert(`Simulation parameters saved! Force: ${parameters[0].value}N, Mass: ${parameters[1].value}kg. Resulting Acceleration: ${acceleration} m/s².`);
+    alert(`Simulation telemetry recorded! Force: ${parameters[0].value} N | Mass: ${parameters[1].value} kg | Acceleration: ${acceleration} m/s²`);
   };
 
   const handleTakeQuiz = () => {
     window.location.href = `/student/quiz?id=${labId}`;
   };
 
+  const force = parameters.find(p => p.id === 'force')?.value || 2.0;
+  const mass = parameters.find(p => p.id === 'mass')?.value || 1.0;
+
   return (
-    <div className="simulation-page-layout">
+    <div className="flex flex-col min-h-screen bg-[#07090e] text-slate-100 selection:bg-blue-500 selection:text-white">
       <Navbar />
-      <div className="simulation-page-container">
-        <header className="simulation-page-header">
-          <h2>Newton's Second Law Interactive Lab</h2>
-          <button className="btn btn-primary" onClick={handleTakeQuiz}>Take Assessment</button>
+
+      {/* Main Container with generous navbar clearance */}
+      <main className="max-w-[1300px] w-[92%] mx-auto pt-28 pb-16 flex-1">
+        
+        {/* Lab Header */}
+        <header className="mb-8 flex justify-between items-end flex-wrap gap-4 border-b border-white/[0.06] pb-6">
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-400 border border-blue-500/30">
+                <Sparkles size={13} />
+                Physics Virtual Chamber
+              </span>
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium bg-white/[0.04] text-slate-400 border border-white/[0.06]">
+                <Cpu size={13} />
+                WebGL Telemetry Engine
+              </span>
+            </div>
+            <h1 className="font-display text-2xl md:text-3xl font-extrabold text-white tracking-tight">
+              Newton's Second Law Interactive Lab
+            </h1>
+            <p className="text-xs md:text-sm text-slate-400">
+              Investigate the fundamental relation between net force, mass, and resulting acceleration (<span className="font-mono text-cyan-300">F = m · a</span>).
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handleTakeQuiz}
+              className="inline-flex items-center gap-2 font-semibold text-xs md:text-sm py-2.5 px-5 rounded-full cursor-pointer transition-all duration-200 bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white shadow-[0_4px_20px_rgba(37,99,235,0.4)] hover:-translate-y-0.5 border-none"
+            >
+              Take Assessment
+              <ArrowRight size={15} />
+            </button>
+          </div>
         </header>
 
-        <div className="simulation-workspace-grid">
-          <div className="simulation-main-area">
+        {/* Workspace Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-6 items-start">
+          
+          {/* Left Column: Interactive Simulation Viewport + Dock Controls */}
+          <div className="flex flex-col gap-5">
             {isARMode ? (
               <ARViewer modelPath="/models/physics/newton.glb" />
             ) : (
-              <SimulationViewer modelPath="/models/physics/newton.glb" isRunning={isRunning}>
-                <div className="hud-display">
-                  <div className="hud-item">
-                    <span className="hud-label">Acceleration (a):</span>
-                    <span className="hud-value">{isRunning ? `${acceleration} m/s²` : '0.00 m/s²'}</span>
-                  </div>
-                </div>
-              </SimulationViewer>
+              <SimulationViewer
+                modelPath="/models/physics/newton.glb"
+                isRunning={isRunning}
+                force={force}
+                mass={mass}
+                acceleration={acceleration}
+              />
             )}
             
             <SimulationControls 
@@ -82,9 +118,10 @@ const Simulation = () => {
             />
           </div>
 
-          <div className="simulation-side-area">
+          {/* Right Column: Parameters & AI Lab Tutor */}
+          <div className="flex flex-col gap-5">
             <ControlPanel 
-              title="Simulation Controls" 
+              title="Physics Parameters" 
               parameters={parameters} 
               onChange={handleParameterChange}
             />
@@ -92,7 +129,8 @@ const Simulation = () => {
             <AIAssistant />
           </div>
         </div>
-      </div>
+      </main>
+
       <Footer />
     </div>
   );

@@ -19,14 +19,14 @@ const Result = () => {
   };
 
   return (
-    <div className="result-page-layout">
+    <div className="flex flex-col min-h-screen">
       <Navbar />
-      <div className="result-page-container">
-        <header className="result-header-section">
-          <h2>Assessment Report</h2>
+      <div className="max-w-[1200px] w-[90%] mx-auto my-12 flex-1">
+        <header className="mb-12 flex justify-between items-end flex-wrap gap-4">
+          <h2 className="text-3.5xl font-bold tracking-tight text-slate-50">Assessment Report</h2>
         </header>
 
-        <div className="result-card-wrapper">
+        <div className="max-w-[650px] mx-auto">
           <ResultCard 
             score={score}
             totalQuestions={total}
