@@ -9,8 +9,8 @@ import { ApiError } from '../utils/ApiError.js';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
 // Model names are configurable via .env for easy swapping
-const FLASH_MODEL_NAME = process.env.GEMINI_FLASH_MODEL || 'gemini-2.0-flash';
-const PRO_MODEL_NAME   = process.env.GEMINI_PRO_MODEL   || 'gemini-1.5-pro';
+const FLASH_MODEL_NAME = process.env.GEMINI_FLASH_MODEL || 'gemini-3.6-flash';
+const PRO_MODEL_NAME   = process.env.GEMINI_PRO_MODEL   || 'gemini-3.6-flash';
 
 let flashModel = null; // Used for: chat, hints, quiz, evaluation
 let proModel   = null; // Used for: performance analysis, lab report generation
