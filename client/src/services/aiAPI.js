@@ -14,4 +14,31 @@ export const getHint = async (message = '', context = {}, history = [], level = 
   });
 };
 
-export default { askAIAssistant, getHint };
+export const generateQuiz = async (experiment = {}, simulation = {}, config = {}, language = 'en') => {
+  return request('/ai/quiz', {
+    method: 'POST',
+    body: JSON.stringify({ experiment, simulation, ...config, language })
+  });
+};
+
+export const evaluateAnswer = async (question = {}, studentAnswer = '', experiment = {}, language = 'en') => {
+  return request('/ai/evaluate', {
+    method: 'POST',
+    body: JSON.stringify({ question, studentAnswer, experiment, language })
+  });
+};
+
+export const analyzePerformance = async (performanceData = {}, student = {}, availableExperiments = [], language = 'en') => {
+  return request('/ai/performance', {
+    method: 'POST',
+    body: JSON.stringify({ performanceData, student, availableExperiments, language })
+  });
+};
+
+export default {
+  askAIAssistant,
+  getHint,
+  generateQuiz,
+  evaluateAnswer,
+  analyzePerformance
+};

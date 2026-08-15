@@ -1,5 +1,11 @@
 import express from 'express';
-import { chatWithAI, getAIHint } from '../controllers/aiController.js';
+import {
+  chatWithAI,
+  getAIHint,
+  generateAIQuiz,
+  evaluateAIQuizAnswer,
+  analyzeStudentPerformance
+} from '../controllers/aiController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -13,12 +19,12 @@ router.post('/chat', chatWithAI);
 // ─── Phase 2: Socratic hint system ──────────────────────────────────────────
 router.post('/hint', getAIHint);
 
-// ─── Phase 3: AI quiz generation and answer evaluation (coming next) ─────────
-// router.post('/quiz',     generateQuiz);
-// router.post('/evaluate', evaluateAnswer);
+// ─── Phase 3: AI quiz generation and answer evaluation ──────────────────────
+router.post('/quiz',     generateAIQuiz);
+router.post('/evaluate', evaluateAIQuizAnswer);
 
-// ─── Phase 4: Student performance analysis (coming next) ────────────────────
-// router.post('/performance', analyzePerformance);
+// ─── Phase 4: Student performance analysis ─────────────────────────────────
+router.post('/performance', analyzeStudentPerformance);
 
 // ─── Phase 5: Lab report generation (coming next) ───────────────────────────
 // router.post('/report', generateLabReport);

@@ -1,25 +1,25 @@
-import { generateChatResponse, generateHintResponse } from '../services/aiService.js';
+import {
+  generateChatResponse,
+  generateHintResponse,
+  generateQuizResponse,
+  evaluateQuizAnswerResponse,
+  generatePerformanceAnalysisResponse
+} from '../services/aiService.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Allowed language codes
+// Allowed language codes and difficulties
 // ─────────────────────────────────────────────────────────────────────────────
 const SUPPORTED_LANGUAGES = new Set(['en', 'hi', 'mr', 'hinglish']);
+const SUPPORTED_DIFFICULTIES = new Set(['easy', 'medium', 'hard']);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/ai/chat
-//
-// Body:
-//   message   {string}  required — the student's question (max 2000 chars)
-//   context   {object}  optional — { experiment, simulation, student }
-//   history   {Array}   optional — [ { role, content } ]
-//   language  {string}  optional — 'en' | 'hi' | 'mr' | 'hinglish' (default: 'en')
 // ─────────────────────────────────────────────────────────────────────────────
 export const chatWithAI = async (req, res, next) => {
   const { message, context, history, language } = req.body;
 
-  // Input validation
   if (!message || typeof message !== 'string' || message.trim() === '') {
     return next(new ApiError(400, '"message" is required and must be a non-empty string.'));
   }
@@ -52,13 +52,6 @@ export const chatWithAI = async (req, res, next) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/ai/hint
-//
-// Body:
-//   message   {string}  optional — question or context query
-//   context   {object}  optional — { experiment, simulation, student }
-//   history   {Array}   optional — [ { role, content } ]
-//   level     {number}  optional — hint level (1, 2, 3, or 4; default: 1)
-//   language  {string}  optional — 'en' | 'hi' | 'mr' | 'hinglish' (default: 'en')
 // ─────────────────────────────────────────────────────────────────────────────
 export const getAIHint = async (req, res, next) => {
   const { message, context, history, level, language } = req.body;
@@ -90,6 +83,122 @@ export const getAIHint = async (req, res, next) => {
 
     return res.status(200).json(
       new ApiResponse(200, hintResponse, 'AI hint generated successfully')
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/quiz
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateAIQuiz = async (req, res, next) => {
+  const {
+    experiment,
+    simulation,
+    difficulty,
+    questionCount,
+    questionTypes,
+    language,
+    studentLevel
+  } = req.body;
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+  const resolvedDifficulty = SUPPORTED_DIFFICULTIES.has(difficulty?.toLowerCase())
+    ? difficulty.toLowerCase()
+    : 'medium';
+
+  let resolvedCount = parseInt(questionCount, 10);
+  if (isNaN(resolvedCount)) {
+    resolvedCount = 5;
+  } else if (resolvedCount < 1 || resolvedCount > 10) {
+    return next(new ApiError(400, '"questionCount" must be an integer between 1 and 10.'));
+  }
+
+  try {
+    const quizResponse = await generateQuizResponse(
+      experiment || {},
+      simulation || {},
+      {
+        difficulty: resolvedDifficulty,
+        questionCount: resolvedCount,
+        questionTypes: Array.isArray(questionTypes) ? questionTypes : ['mcq', 'true_false'],
+        studentLevel: studentLevel || 'intermediate'
+      },
+      resolvedLanguage
+    );
+
+    return res.status(200).json(
+      new ApiResponse(200, quizResponse, 'AI quiz generated successfully')
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/evaluate
+// ─────────────────────────────────────────────────────────────────────────────
+export const evaluateAIQuizAnswer = async (req, res, next) => {
+  const { question, studentAnswer, experiment, language } = req.body;
+
+  if (!question || typeof question !== 'object') {
+    return next(new ApiError(400, '"question" object is required.'));
+  }
+
+  if (studentAnswer === undefined || studentAnswer === null || typeof studentAnswer !== 'string') {
+    return next(new ApiError(400, '"studentAnswer" string is required.'));
+  }
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+
+  try {
+    const evaluationResponse = await evaluateQuizAnswerResponse(
+      question,
+      studentAnswer.trim(),
+      experiment || {},
+      resolvedLanguage
+    );
+
+    return res.status(200).json(
+      new ApiResponse(200, evaluationResponse, 'Quiz answer evaluated successfully')
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/performance
+//
+// Body:
+//   performanceData      {object}  optional — performance stats, topic performance, recent attempts
+//   student              {object}  optional — student level and profile info
+//   availableExperiments {Array}   optional — list of available experiments in platform
+//   language             {string}  optional — 'en' | 'hi' | 'mr' | 'hinglish' (default: 'en')
+// ─────────────────────────────────────────────────────────────────────────────
+export const analyzeStudentPerformance = async (req, res, next) => {
+  const { performanceData, performance, student, availableExperiments, language } = req.body;
+
+  // Support both performanceData or performance parameter naming
+  const perfData = performanceData || performance || {};
+
+  if (typeof perfData !== 'object') {
+    return next(new ApiError(400, '"performanceData" must be an object when provided.'));
+  }
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+
+  try {
+    const perfResponse = await generatePerformanceAnalysisResponse(
+      perfData,
+      student || {},
+      Array.isArray(availableExperiments) ? availableExperiments : [],
+      resolvedLanguage
+    );
+
+    return res.status(200).json(
+      new ApiResponse(200, perfResponse, 'Student performance analyzed successfully')
     );
   } catch (error) {
     next(error);

@@ -41,8 +41,6 @@ const LANGUAGE_INSTRUCTIONS = {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // System Prompt Builder
-// Constructs the ViksitAI persona and behavioural rules injected into every
-// Gemini call. Language directive is included here.
 // ─────────────────────────────────────────────────────────────────────────────
 const buildSystemPrompt = (language = 'en') => {
   const langInstruction = LANGUAGE_INSTRUCTIONS[language] || LANGUAGE_INSTRUCTIONS.en;
@@ -67,8 +65,6 @@ BEHAVIOURAL RULES:
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Experiment Context Formatter
-// Converts the incoming experiment + simulation objects into a readable
-// natural-language block for the Gemini prompt.
 // ─────────────────────────────────────────────────────────────────────────────
 const formatExperimentContext = (experiment, simulation) => {
   if (!experiment && !simulation) return '';
@@ -115,8 +111,6 @@ Current Step: ${experiment.currentStep != null ? experiment.currentStep : 'Not s
 
 // ─────────────────────────────────────────────────────────────────────────────
 // History Formatter
-// Converts the conversation history array into a compact readable transcript.
-// Keeps only the last 10 turns to stay within token limits.
 // ─────────────────────────────────────────────────────────────────────────────
 const formatHistory = (history) => {
   if (!Array.isArray(history) || history.length === 0) return '';
@@ -131,11 +125,8 @@ const formatHistory = (history) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // JSON Extractor
-// If Gemini wraps its JSON inside markdown code fences (it sometimes does),
-// this strips the fences before parsing.
 // ─────────────────────────────────────────────────────────────────────────────
 const extractJSON = (raw) => {
-  // Strip ```json ... ``` or ``` ... ``` code fences if present
   const fenceMatch = raw.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
   const jsonStr    = fenceMatch ? fenceMatch[1] : raw.trim();
   return JSON.parse(jsonStr);
@@ -143,7 +134,6 @@ const extractJSON = (raw) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fallback Response Builders
-// Used when GEMINI_API_KEY is not configured or the API call fails.
 // ─────────────────────────────────────────────────────────────────────────────
 const fallbackChatResponse = (language = 'en') => ({
   type:            'chat',
@@ -193,11 +183,213 @@ const fallbackHintResponse = (level = 1, language = 'en') => {
   };
 };
 
+const fallbackQuizResponse = (experiment = {}, config = {}, language = 'en') => {
+  const title = experiment.title || "Newton's Second Law of Motion";
+  const diff  = config.difficulty || 'medium';
+  const count = config.questionCount || 3;
+
+  const mockQuestions = [
+    {
+      id: 'q1',
+      question: `Under ${title}, if net force on a cart is doubled while mass is constant, what happens to acceleration?`,
+      type: 'mcq',
+      options: ['It is halved', 'It remains constant', 'It is doubled', 'It is quadrupled'],
+      correctAnswer: 'It is doubled',
+      explanation: 'Newton\'s Second Law (a = F/m) states acceleration is directly proportional to net force.',
+      hint: 'Think of a = F/m with mass constant.',
+      difficulty: diff,
+      concept: "Newton's Second Law"
+    },
+    {
+      id: 'q2',
+      question: 'A 2.0 kg cart subjected to 8.0 N net force experiences an acceleration of 4.0 m/s².',
+      type: 'true_false',
+      options: ['True', 'False'],
+      correctAnswer: 'True',
+      explanation: 'Using a = F/m: 8.0 N / 2.0 kg = 4.0 m/s².',
+      hint: 'Divide force by mass.',
+      difficulty: diff,
+      concept: 'Force-Acceleration Calculation'
+    },
+    {
+      id: 'q3',
+      question: 'In a frictionless virtual track, what net force is needed to maintain a constant velocity?',
+      type: 'mcq',
+      options: ['A force equal to cart weight', 'Zero force', 'Force proportional to velocity', 'A constant force'],
+      correctAnswer: 'Zero force',
+      explanation: 'According to Newton\'s First Law, zero net force is required to maintain constant velocity when friction is zero.',
+      hint: 'Inertia keeps velocity constant without net force.',
+      difficulty: diff,
+      concept: 'Frictionless Motion'
+    }
+  ];
+
+  const questions = [];
+  for (let i = 0; i < count; i++) {
+    const template = mockQuestions[i % mockQuestions.length];
+    questions.push({ ...template, id: `q${i + 1}` });
+  }
+
+  return {
+    type: 'quiz',
+    experimentTitle: title,
+    difficulty: diff,
+    questionCount: questions.length,
+    language,
+    questions,
+    isFallback: true
+  };
+};
+
+const fallbackEvaluationResponse = (question = {}, studentAnswer = '', language = 'en') => {
+  const correctAns = question.correctAnswer || (question.options ? question.options[0] : 'True');
+  const isCorrect  = (studentAnswer || '').trim().toLowerCase() === correctAns.trim().toLowerCase();
+
+  return {
+    type: 'evaluation',
+    correct: isCorrect,
+    score: isCorrect ? 1 : 0,
+    feedback: isCorrect
+      ? 'Great job! Your answer is correct and reflects a accurate understanding of the concept.'
+      : `Not quite. The correct answer is "${correctAns}". Review the underlying principles.`,
+    correctAnswer: correctAns,
+    explanation: question.explanation || 'According to fundamental physics laws, acceleration is determined by force divided by mass.',
+    conceptGap: isCorrect ? null : (question.concept || 'Application of experimental formula'),
+    hint: isCorrect ? null : (question.hint || 'Review the formula F = m * a'),
+    voiceText: isCorrect
+      ? 'Great job! Your answer is correct.'
+      : `Incorrect. The correct answer is ${correctAns}.`,
+    language,
+    isFallback: true
+  };
+};
+
+const fallbackPerformanceResponse = (performanceData = {}, student = {}, availableExperiments = [], language = 'en') => {
+  const perf = performanceData.performance || {};
+  const topics = performanceData.topicPerformance || [];
+  const attempts = performanceData.recentAttempts || [];
+  const diffPerf = performanceData.difficultyPerformance || null;
+
+  const totalQ = perf.totalQuestions || 0;
+  const correctQ = perf.correctAnswers || 0;
+  const avgScore = perf.averageScore || (totalQ > 0 ? Math.round((correctQ / totalQ) * 100) : 0);
+
+  // Analyze strengths and weak topics
+  const strengths = [];
+  const weakTopics = [];
+
+  topics.forEach(t => {
+    if (t.score >= 80) strengths.push(t.topic);
+    else if (t.score < 70) weakTopics.push(t.topic);
+  });
+
+  if (strengths.length === 0 && avgScore >= 75) strengths.push('General Lab Theory');
+  if (weakTopics.length === 0 && avgScore < 70) weakTopics.push('Complex Application Problems');
+
+  // Trend analysis
+  let trendStatus = 'insufficient_data';
+  let trendEvidence = 'Insufficient historical data (less than 2 attempts).';
+
+  if (attempts.length >= 2) {
+    const scores = attempts.map(a => a.score || 0);
+    const firstHalf = scores.slice(0, Math.floor(scores.length / 2));
+    const secondHalf = scores.slice(Math.floor(scores.length / 2));
+
+    const avgFirst = firstHalf.reduce((a, b) => a + b, 0) / firstHalf.length;
+    const avgSecond = secondHalf.reduce((a, b) => a + b, 0) / secondHalf.length;
+
+    if (avgSecond - avgFirst >= 5) {
+      trendStatus = 'improving';
+      trendEvidence = `Average score increased from ${Math.round(avgFirst)}% to ${Math.round(avgSecond)}% across recent attempts.`;
+    } else if (avgFirst - avgSecond >= 5) {
+      trendStatus = 'declining';
+      trendEvidence = `Average score decreased from ${Math.round(avgFirst)}% to ${Math.round(avgSecond)}% across recent attempts.`;
+    } else {
+      trendStatus = 'stable';
+      trendEvidence = `Average score remained stable around ${Math.round(avgSecond)}%.`;
+    }
+  }
+
+  // Difficulty analysis
+  let difficultyAnalysis = null;
+  if (diffPerf) {
+    let diffInsight = 'Balanced performance across difficulty levels.';
+    if (diffPerf.easy > (diffPerf.hard || 0) + 20) {
+      diffInsight = 'Strong performance on foundational easy questions, but accuracy decreases on hard multi-step problems.';
+    }
+    difficultyAnalysis = {
+      easy: diffPerf.easy || 0,
+      medium: diffPerf.medium || 0,
+      hard: diffPerf.hard || 0,
+      insight: diffInsight
+    };
+  }
+
+  // Map next experiments strictly from availableExperiments
+  const nextExperiments = [];
+  if (Array.isArray(availableExperiments) && availableExperiments.length > 0) {
+    availableExperiments.forEach(exp => {
+      if (weakTopics.some(wt => (exp.title || '').toLowerCase().includes(wt.toLowerCase()))) {
+        nextExperiments.push({
+          id: exp.id || exp._id || 'exp_next',
+          title: exp.title || 'Next Experiment',
+          reason: `Recommended to strengthen understanding of ${exp.title}.`
+        });
+      }
+    });
+
+    if (nextExperiments.length === 0) {
+      const firstExp = availableExperiments[0];
+      nextExperiments.push({
+        id: firstExp.id || firstExp._id || 'exp_next',
+        title: firstExp.title || 'Recommended Lab',
+        reason: 'Recommended based on overall curriculum progression.'
+      });
+    }
+  }
+
+  // Study plan
+  const studyPlan = weakTopics.map(wt => ({
+    topic: wt,
+    priority: 'high',
+    reason: `Recent performance on ${wt} shows room for improvement.`,
+    recommendedAction: `Review ${wt} theoretical principles and re-run related 3D simulations.`
+  }));
+
+  if (studyPlan.length === 0) {
+    studyPlan.push({
+      topic: 'Advanced Problem Solving',
+      priority: 'medium',
+      reason: 'Maintain momentum across all completed lab modules.',
+      recommendedAction: 'Attempt hard difficulty quizzes for your completed labs.'
+    });
+  }
+
+  const summary = `Overall average score is ${avgScore}%. Completed ${perf.completedExperiments || 0} labs with ${perf.totalQuizzes || 0} quizzes taken.`;
+  const encouragement = avgScore >= 80
+    ? 'Excellent progress! Keep up the outstanding analytical work.'
+    : 'Good effort! Focus on your target study plan to master weaker concepts.';
+
+  return {
+    type: 'performance',
+    summary,
+    strengths,
+    weakTopics,
+    learningGaps: weakTopics.map(wt => `Conceptual application of ${wt}`),
+    recommendations: studyPlan.map(sp => sp.recommendedAction),
+    nextExperiments,
+    studyPlan,
+    trend: { status: trendStatus, evidence: trendEvidence },
+    difficultyAnalysis,
+    encouragement,
+    language,
+    voiceText: `Student performance overall average score is ${avgScore} percent. ${encouragement}`,
+    isFallback: true
+  };
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 1: Generate Chat Response
-//
-// Called by: POST /api/ai/chat
-// Model:     gemini-3.6-flash (fast, suitable for real-time in-simulation chat)
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateChatResponse = async (message, context = {}, history = [], language = 'en') => {
   if (!flashModel) {
@@ -270,15 +462,6 @@ ${outputSchema}`;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 2: Generate Socratic Hint
-//
-// Called by: POST /api/ai/hint
-// Model:     gemini-3.6-flash
-//
-// Progressive Hint Levels:
-//   Level 1: Conceptual nudge (gentle, indirect question or guidance)
-//   Level 2: Formula / concept guidance (points to formula without solving)
-//   Level 3: Numerical guidance using actual simulation parameters
-//   Level 4: Direct explanation / worked step-by-step resolution
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateHintResponse = async (message = '', context = {}, history = [], level = 1, language = 'en') => {
   const safeLevel = Math.min(Math.max(parseInt(level, 10) || 1, 1), 4);
@@ -354,6 +537,310 @@ ${outputSchema}`;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// FEATURE 3: Generate AI Quiz
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateQuizResponse = async (experiment = {}, simulation = {}, config = {}, language = 'en') => {
+  const difficulty   = config.difficulty || 'medium';
+  const rawCount     = parseInt(config.questionCount, 10);
+  const questionCount = isNaN(rawCount) ? 5 : Math.min(Math.max(rawCount, 1), 10);
+  const studentLevel = config.studentLevel || 'intermediate';
+  const questionTypes = Array.isArray(config.questionTypes) && config.questionTypes.length > 0
+    ? config.questionTypes
+    : ['mcq', 'true_false'];
+
+  if (!flashModel) {
+    return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+  }
+
+  const systemPrompt    = buildSystemPrompt(language);
+  const experimentBlock = formatExperimentContext(experiment, simulation);
+
+  const outputSchema = `{
+  "type": "quiz",
+  "experimentTitle": "${experiment.title || 'Science Experiment'}",
+  "difficulty": "${difficulty}",
+  "questionCount": ${questionCount},
+  "language": "${language}",
+  "questions": [
+    {
+      "id": "q1",
+      "question": "<clear educational question grounded in experiment>",
+      "type": "<mcq | true_false>",
+      "options": ["<option 1>", "<option 2>", "<option 3>", "<option 4>"],
+      "correctAnswer": "<must match exactly one of the options>",
+      "explanation": "<detailed scientific explanation of why this answer is correct>",
+      "hint": "<Socratic hint to guide a student who gets stuck>",
+      "difficulty": "${difficulty}",
+      "concept": "<core concept tested, e.g. Newton's Second Law>"
+    }
+  ]
+}`;
+
+  const fullPrompt = `${systemPrompt}
+${experimentBlock}
+
+QUIZ GENERATION CONFIG:
+- Difficulty: ${difficulty}
+- Question Count: Exactly ${questionCount} questions
+- Student Level: ${studentLevel}
+- Allowed Types: ${questionTypes.join(', ')}
+- Target Language: ${language}
+
+RULES FOR QUIZ QUESTIONS:
+1. Questions MUST be strictly grounded in the experiment context provided above.
+2. For MCQ: Provide exactly 4 options. Exactly ONE option must be correct. Incorrect options must be plausible distractors.
+3. For True/False: Provide options ["True", "False"]. The correctAnswer must be "True" or "False".
+4. Do NOT invent hypothetical simulation parameters that contradict the context.
+5. Provide explanations and hints in the requested language.
+6. Ensure each question tests scientific understanding, not just rote memory.
+
+Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
+${outputSchema}`;
+
+  try {
+    const result = await flashModel.generateContent(fullPrompt);
+    const raw    = result.response.text();
+
+    let parsed;
+    try {
+      parsed = extractJSON(raw);
+    } catch {
+      console.warn('[ViksitAI] JSON parse failed for quiz generation. Returning fallback quiz.');
+      return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+    }
+
+    const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+
+    const sanitizedQuestions = questions.map((q, idx) => ({
+      id:            q.id || `q${idx + 1}`,
+      question:      q.question || 'What principle governs this experiment?',
+      type:          (q.type === 'true_false' || q.type === 'tf') ? 'true_false' : 'mcq',
+      options:       Array.isArray(q.options) && q.options.length >= 2 ? q.options : ['True', 'False'],
+      correctAnswer: q.correctAnswer || (q.options ? q.options[0] : 'True'),
+      explanation:   q.explanation || 'Review the experimental principles.',
+      hint:          q.hint || 'Consider the relationship between force and mass.',
+      difficulty:    q.difficulty || difficulty,
+      concept:       q.concept || experiment.title || 'Science Theory'
+    }));
+
+    return {
+      type:            'quiz',
+      experimentTitle: parsed.experimentTitle || experiment.title || 'Science Experiment',
+      difficulty:      parsed.difficulty || difficulty,
+      questionCount:   sanitizedQuestions.length,
+      language:        parsed.language || language,
+      questions:       sanitizedQuestions
+    };
+  } catch (error) {
+    console.error('[ViksitAI] Gemini quiz generation error:', error.message);
+    return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FEATURE 4: Evaluate Quiz Answer
+// ─────────────────────────────────────────────────────────────────────────────
+export const evaluateQuizAnswerResponse = async (question = {}, studentAnswer = '', experiment = {}, language = 'en') => {
+  if (!flashModel) {
+    return fallbackEvaluationResponse(question, studentAnswer, language);
+  }
+
+  const systemPrompt    = buildSystemPrompt(language);
+  const experimentBlock = formatExperimentContext(experiment, null);
+
+  const outputSchema = `{
+  "type": "evaluation",
+  "correct": <true | false>,
+  "score": <1 for correct, 0 for incorrect>,
+  "feedback": "<encouraging educational feedback tailored to the student's answer>",
+  "correctAnswer": "${question.correctAnswer || ''}",
+  "explanation": "<scientific explanation of why the correct answer is right>",
+  "conceptGap": "<null if correct, or brief description of the student's concept gap if incorrect>",
+  "hint": "<null if correct, or a helpful Socratic hint for improvement if incorrect>",
+  "voiceText": "<feedback rewritten as clean spoken text suitable for text-to-speech>",
+  "language": "${language}"
+}`;
+
+  const fullPrompt = `${systemPrompt}
+${experimentBlock}
+
+QUESTION TO EVALUATE:
+Question: "${question.question || ''}"
+Question Type: ${question.type || 'mcq'}
+Options: ${JSON.stringify(question.options || [])}
+Correct Answer: "${question.correctAnswer || ''}"
+Question Concept: "${question.concept || 'Science Principle'}"
+Expected Explanation: "${question.explanation || ''}"
+
+STUDENT SUBMITTED ANSWER: "${studentAnswer}"
+
+INSTRUCTIONS:
+1. Determine if the student's answer is correct by comparing it logically to the correct answer.
+2. If correct: score = 1, correct = true, conceptGap = null, hint = null.
+3. If incorrect: score = 0, correct = false, identify the specific conceptGap and provide a constructive hint.
+4. voiceText must be plain speech without symbols or markdown formatting.
+5. Answer strictly in the target language (${language}).
+
+Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
+${outputSchema}`;
+
+  try {
+    const result = await flashModel.generateContent(fullPrompt);
+    const raw    = result.response.text();
+
+    let parsed;
+    try {
+      parsed = extractJSON(raw);
+    } catch {
+      console.warn('[ViksitAI] JSON parse failed for evaluation. Returning fallback evaluation.');
+      return fallbackEvaluationResponse(question, studentAnswer, language);
+    }
+
+    const isCorrect = Boolean(parsed.correct);
+
+    return {
+      type:          'evaluation',
+      correct:       isCorrect,
+      score:         isCorrect ? 1 : 0,
+      feedback:      parsed.feedback || (isCorrect ? 'Correct answer!' : 'Incorrect answer.'),
+      correctAnswer: parsed.correctAnswer || question.correctAnswer || '',
+      explanation:   parsed.explanation || question.explanation || '',
+      conceptGap:    isCorrect ? null : (parsed.conceptGap || question.concept || 'Concept application'),
+      hint:          isCorrect ? null : (parsed.hint || question.hint || 'Review theoretical principle'),
+      voiceText:     parsed.voiceText || parsed.feedback || '',
+      language:      parsed.language || language
+    };
+  } catch (error) {
+    console.error('[ViksitAI] Gemini evaluation error:', error.message);
+    return fallbackEvaluationResponse(question, studentAnswer, language);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FEATURE 5: Analyze Student Performance
+//
+// Called by: POST /api/ai/performance
+// Model:     proModel (gemini-3.6-flash)
+// ─────────────────────────────────────────────────────────────────────────────
+export const generatePerformanceAnalysisResponse = async (
+  performanceData = {},
+  student = {},
+  availableExperiments = [],
+  language = 'en'
+) => {
+  const modelToUse = proModel || flashModel;
+
+  if (!modelToUse) {
+    return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
+  }
+
+  const systemPrompt = buildSystemPrompt(language);
+
+  const perfObj  = performanceData.performance || {};
+  const topics   = performanceData.topicPerformance || [];
+  const attempts = performanceData.recentAttempts || [];
+  const diffPerf = performanceData.difficultyPerformance || null;
+
+  const availableExpsFormatted = Array.isArray(availableExperiments)
+    ? availableExperiments.map(e => ({ id: e.id || e._id, title: e.title, subject: e.subject }))
+    : [];
+
+  const outputSchema = `{
+  "type": "performance",
+  "summary": "<2-sentence clear overview of overall student performance>",
+  "strengths": ["<strength 1>", "<strength 2>"],
+  "weakTopics": ["<weak topic 1>", "<weak topic 2>"],
+  "learningGaps": ["<specific concept gap 1>", "<specific concept gap 2>"],
+  "recommendations": ["<actionable recommendation 1>", "<actionable recommendation 2>"],
+  "nextExperiments": [
+    {
+      "id": "<must match an ID from availableExperiments list if available>",
+      "title": "<experiment title>",
+      "reason": "<why this experiment is recommended>"
+    }
+  ],
+  "studyPlan": [
+    {
+      "topic": "<topic name>",
+      "priority": "<high | medium | low>",
+      "reason": "<why this topic needs study>",
+      "recommendedAction": "<actionable study step>"
+    }
+  ],
+  "trend": {
+    "status": "<improving | declining | stable | insufficient_data>",
+    "evidence": "<explanation of trend status based on historical attempts>"
+  },
+  "difficultyAnalysis": {
+    "easy": ${diffPerf?.easy != null ? diffPerf.easy : 'null'},
+    "medium": ${diffPerf?.medium != null ? diffPerf.medium : 'null'},
+    "hard": ${diffPerf?.hard != null ? diffPerf.hard : 'null'},
+    "insight": "<analysis of performance across difficulty tiers, or null if no difficulty data provided>"
+  },
+  "encouragement": "<constructive, motivating closing statement>",
+  "language": "${language}",
+  "voiceText": "<plain speech summary suitable for speech synthesis — no symbols, no markdown>"
+}`;
+
+  const fullPrompt = `${systemPrompt}
+
+STUDENT PROFILE:
+Name: "${student.name || 'Student'}"
+Level: "${student.level || 'intermediate'}"
+
+PERFORMANCE DATA:
+Overview: ${JSON.stringify(perfObj)}
+Topic Performance: ${JSON.stringify(topics)}
+Difficulty Performance: ${diffPerf ? JSON.stringify(diffPerf) : 'Not provided'}
+Historical Attempt Scores: ${JSON.stringify(attempts.map(a => a.score))}
+
+AVAILABLE EXPERIMENTS IN PLATFORM:
+${JSON.stringify(availableExpsFormatted)}
+
+ANALYSIS INSTRUCTIONS:
+1. Do NOT invent scores, attempts, topics, or experiments not provided above.
+2. If attempts count is less than 2, trend.status MUST be "insufficient_data" and evidence MUST explain why.
+3. Next experiments MUST be chosen ONLY from the AVAILABLE EXPERIMENTS list provided above.
+4. Keep the tone encouraging, educational, and constructive.
+5. Write all strings in the target language (${language}).
+
+Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
+${outputSchema}`;
+
+  try {
+    const result = await modelToUse.generateContent(fullPrompt);
+    const raw    = result.response.text();
+
+    let parsed;
+    try {
+      parsed = extractJSON(raw);
+    } catch {
+      console.warn('[ViksitAI] JSON parse failed for performance analysis. Returning fallback analysis.');
+      return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
+    }
+
+    return {
+      type:               'performance',
+      summary:            parsed.summary || 'Student performance data analyzed.',
+      strengths:          Array.isArray(parsed.strengths) ? parsed.strengths : [],
+      weakTopics:         Array.isArray(parsed.weakTopics) ? parsed.weakTopics : [],
+      learningGaps:       Array.isArray(parsed.learningGaps) ? parsed.learningGaps : [],
+      recommendations:    Array.isArray(parsed.recommendations) ? parsed.recommendations : [],
+      nextExperiments:    Array.isArray(parsed.nextExperiments) ? parsed.nextExperiments : [],
+      studyPlan:          Array.isArray(parsed.studyPlan) ? parsed.studyPlan : [],
+      trend:              parsed.trend || { status: 'insufficient_data', evidence: 'Insufficient historical data.' },
+      difficultyAnalysis: parsed.difficultyAnalysis || null,
+      encouragement:      parsed.encouragement || 'Keep up your dedication to learning!',
+      language:           parsed.language || language,
+      voiceText:          parsed.voiceText || parsed.summary || ''
+    };
+  } catch (error) {
+    console.error('[ViksitAI] Gemini performance analysis error:', error.message);
+    return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Legacy Compatibility Export
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateAIResponse = async (userMessage, context = {}) => {
@@ -361,4 +848,11 @@ export const generateAIResponse = async (userMessage, context = {}) => {
   return result.reply;
 };
 
-export default { generateChatResponse, generateHintResponse, generateAIResponse };
+export default {
+  generateChatResponse,
+  generateHintResponse,
+  generateQuizResponse,
+  evaluateQuizAnswerResponse,
+  generatePerformanceAnalysisResponse,
+  generateAIResponse
+};

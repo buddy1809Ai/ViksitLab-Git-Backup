@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { askAIAssistant, getHint } from '../../services/aiAPI';
+import { askAIAssistant, getHint, generateQuiz, evaluateAnswer, analyzePerformance } from '../../services/aiAPI';
 import Button from '../common/Button';
 
 const AIAssistant = ({ context = {} }) => {
@@ -7,11 +7,13 @@ const AIAssistant = ({ context = {} }) => {
     {
       id: 1,
       sender: 'ai',
-      text: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment or click "💡 Get Hint" for step-by-step Socratic guidance.',
+      text: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment, click "💡 Get Hint" for Socratic guidance, request a Quiz, or ask for performance insights.',
       suggestedPrompts: [
         'What formula applies here?',
         'How does mass affect acceleration?',
-        'Give me a hint for the current step.'
+        'Give me a hint for the current step.',
+        '📝 Test my knowledge with a Quiz',
+        '📊 Analyze my learning performance'
       ],
       voiceText: 'Hello! I am your ViksitLab AI Assistant. Ask me anything about your current experiment.'
     }
@@ -46,6 +48,20 @@ const AIAssistant = ({ context = {} }) => {
     if (e) e.preventDefault();
     const query = (textOverride || input).trim();
     if (!query || loading) return;
+
+    // Check if user clicked a Quiz trigger prompt
+    if (query.includes('Quiz') || query.includes('quiz') || query.includes('Test my knowledge')) {
+      handleRequestQuiz();
+      if (!textOverride) setInput('');
+      return;
+    }
+
+    // Check if user clicked Performance Analysis trigger prompt
+    if (query.includes('Analyze my learning performance') || query.includes('performance') || query.includes('Performance')) {
+      handleRequestPerformanceAnalysis();
+      if (!textOverride) setInput('');
+      return;
+    }
 
     const userMsg = { id: Date.now(), sender: 'user', text: query };
     const updatedMessages = [...messages, userMsg];
@@ -128,6 +144,109 @@ const AIAssistant = ({ context = {} }) => {
     } catch (err) {
       console.error('[ViksitAI] Hint UI Error:', err);
       setError(err.message || 'Error fetching hint.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestQuiz = async () => {
+    if (loading) return;
+
+    const userQuizMsg = {
+      id: Date.now(),
+      sender: 'user',
+      text: '📝 Generating an AI Quiz for this lab...'
+    };
+
+    setMessages(prev => [...prev, userQuizMsg]);
+    setLoading(true);
+    setError(null);
+
+    try {
+      const res = await generateQuiz(
+        context.experiment || {},
+        context.simulation || {},
+        { difficulty: 'medium', questionCount: 3, questionTypes: ['mcq', 'true_false'] },
+        language
+      );
+
+      if (res && res.success && res.data) {
+        const quizData = res.data;
+        const formattedQuestions = (quizData.questions || []).map((q, idx) =>
+          `**Q${idx + 1} (${q.type.toUpperCase()})**: ${q.question}\nOptions: ${q.options.join(', ')}`
+        ).join('\n\n');
+
+        const aiMsg = {
+          id: Date.now() + 1,
+          sender: 'ai',
+          text: `📝 **AI Generated Quiz (${quizData.experimentTitle || 'Lab'})**:\n\n${formattedQuestions}`,
+          suggestedPrompts: [
+            'Evaluate Q1',
+            'Give me another quiz',
+            'Explain Newton laws again'
+          ],
+          voiceText: `Generated a ${quizData.questionCount} question quiz for ${quizData.experimentTitle || 'this experiment'}.`,
+          isQuiz: true
+        };
+        setMessages(prev => [...prev, aiMsg]);
+      } else {
+        setError((res && res.error) ? res.error : 'Failed to generate AI quiz.');
+      }
+    } catch (err) {
+      console.error('[ViksitAI] Quiz UI Error:', err);
+      setError(err.message || 'Error generating quiz.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestPerformanceAnalysis = async () => {
+    if (loading) return;
+
+    const userPerfMsg = {
+      id: Date.now(),
+      sender: 'user',
+      text: '📊 Analyzing my learning performance...'
+    };
+
+    setMessages(prev => [...prev, userPerfMsg]);
+    setLoading(true);
+    setError(null);
+
+    try {
+      const res = await analyzePerformance(
+        context.studentPerformance || {},
+        context.student || {},
+        context.availableExperiments || [],
+        language
+      );
+
+      if (res && res.success && res.data) {
+        const perfData = res.data;
+        const textSummary = `📊 **AI Performance Analysis**:\n${perfData.summary}\n\n` +
+          `💪 **Strengths**: ${perfData.strengths.join(', ') || 'Keep practicing!'}\n` +
+          `🎯 **Focus Topics**: ${perfData.weakTopics.join(', ') || 'All topics on track!'}\n` +
+          `📈 **Trend**: ${perfData.trend?.status || 'Active'} — ${perfData.trend?.evidence || ''}\n\n` +
+          `✨ *${perfData.encouragement}*`;
+
+        const aiMsg = {
+          id: Date.now() + 1,
+          sender: 'ai',
+          text: textSummary,
+          suggestedPrompts: [
+            'How can I improve weak topics?',
+            'Give me a hard quiz on weak topics',
+            'What experiment should I do next?'
+          ],
+          voiceText: perfData.voiceText || perfData.summary || ''
+        };
+        setMessages(prev => [...prev, aiMsg]);
+      } else {
+        setError((res && res.error) ? res.error : 'Failed to analyze performance.');
+      }
+    } catch (err) {
+      console.error('[ViksitAI] Performance UI Error:', err);
+      setError(err.message || 'Error fetching performance analysis.');
     } finally {
       setLoading(false);
     }
