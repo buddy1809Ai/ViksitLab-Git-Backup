@@ -2,48 +2,30 @@ import React from 'react';
 import Navbar from '../../components/common/Navbar';
 import Footer from '../../components/common/Footer';
 import Button from '../../components/common/Button';
+import { getExperimentConfig } from '../../config/experimentRegistry';
 
 const ExperimentDetails = () => {
   const pathParts = window.location.pathname.split('/');
   const experimentId = pathParts[pathParts.length - 1] || 'newton';
 
-  const experimentData = {
-    newton: {
-      title: "Newton's Second Law of Motion",
-      subject: "Physics",
-      difficulty: "Medium",
-      duration: "20 minutes",
-      objective: "To verify that the acceleration of an object is directly proportional to the net force acting on it and inversely proportional to its mass (F = ma).",
-      theory: "In this experiment, you will manipulate the applied force on a dynamic cart and measure its acceleration. You can also add masses to the cart to observe how increased mass reduces acceleration under a constant force. This simulation uses a frictionless track to match theoretical calculations.",
-      steps: [
-        "Load the Newton's Second Law 3D simulation.",
-        "Set the cart mass to 1.0 kg using the parameters panel.",
-        "Apply a constant force of 2.0 N and press Run.",
-        "Record the measured acceleration from the HUD.",
-        "Increase the mass of the cart to 2.0 kg and rerun. Observe the acceleration change."
-      ]
-    },
-    titration: {
-      title: "Acid-Base Titration",
-      subject: "Chemistry",
-      difficulty: "Hard",
-      duration: "30 minutes",
-      objective: "To determine the concentration of an unknown hydrochloric acid solution using a standard sodium hydroxide solution.",
-      theory: "Titration is a technique where a solution of known concentration is used to determine the concentration of an unknown solution. Indicators change color at the neutralization point (endpoint).",
-      steps: [
-        "Prepare the buret with NaOH solution.",
-        "Measure exactly 25.0 mL of unknown HCl into the erlenmeyer flask.",
-        "Add 2 drops of phenolphthalein indicator.",
-        "Slowly drip NaOH while swirling until a persistent light-pink color appears.",
-        "Record the volume and compute molarity."
-      ]
-    }
+  const expConfig = getExperimentConfig(experimentId);
+  const currentLab = {
+    title: expConfig.title,
+    subject: expConfig.subject,
+    difficulty: expConfig.difficulty,
+    duration: expConfig.duration || '20 minutes',
+    objective: expConfig.objective,
+    theory: expConfig.theory,
+    steps: Array.isArray(expConfig.procedure) && expConfig.procedure.length > 0 ? expConfig.procedure : [
+      `Initialize ${expConfig.title} 3D simulation setup.`,
+      `Adjust live parameter sliders on the control panel.`,
+      `Observe telemetry readings and calculate theoretical outputs.`,
+      `Interact with ViksitAI Copilot for socratic guidance and take the quiz.`
+    ]
   };
 
-  const currentLab = experimentData[experimentId] || experimentData.newton;
-
   const handleStartSimulation = () => {
-    window.location.href = `/student/simulation?id=${experimentId}`;
+    window.location.href = `/student/simulation?id=${expConfig.id || experimentId}`;
   };
 
   const getSubjectColor = (subj) => {

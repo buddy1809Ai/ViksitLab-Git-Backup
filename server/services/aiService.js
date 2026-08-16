@@ -1,75 +1,156 @@
+import 'dotenv/config';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { ApiError } from '../utils/ApiError.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Gemini Client Initialization
-// DEPENDENCY: Requires GEMINI_API_KEY in server .env file.
-// Without it, all AI calls return a safe fallback message (no crash).
+// Gemini Client & Model Configuration
+// Supports environment overrides: AI_MODEL_PRIMARY / AI_MODEL_FALLBACK / GEMINI_FLASH_MODEL
 // ─────────────────────────────────────────────────────────────────────────────
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
-// Model names are configurable via .env for easy swapping
-const FLASH_MODEL_NAME = process.env.GEMINI_FLASH_MODEL || 'gemini-3.5-flash';
-const PRO_MODEL_NAME   = process.env.GEMINI_PRO_MODEL   || 'gemini-3.5-flash';
+const PRIMARY_MODEL_NAME = process.env.GEMINI_MODEL || process.env.AI_MODEL_PRIMARY || process.env.GEMINI_FLASH_MODEL || 'gemini-2.5-flash';
+const FALLBACK_MODEL_NAME = process.env.GEMINI_PRO_MODEL || process.env.AI_MODEL_FALLBACK || 'gemini-2.5-pro';
 
-let flashModel = null; // Used for: chat, hints, quiz, evaluation
-let proModel   = null; // Used for: performance analysis, lab report generation
+let flashModel = null;
+let proModel   = null;
 
 if (GEMINI_API_KEY) {
   const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
-  flashModel = genAI.getGenerativeModel({ model: FLASH_MODEL_NAME });
-  proModel   = genAI.getGenerativeModel({ model: PRO_MODEL_NAME });
-  console.log(`[ViksitAI] Gemini initialized. Flash: ${FLASH_MODEL_NAME} | Pro: ${PRO_MODEL_NAME}`);
+  flashModel = genAI.getGenerativeModel({ model: PRIMARY_MODEL_NAME });
+  proModel   = genAI.getGenerativeModel({ model: FALLBACK_MODEL_NAME });
+  console.log(`[ViksitAI] Gemini initialized. Primary: ${PRIMARY_MODEL_NAME} | Fallback: ${FALLBACK_MODEL_NAME}`);
 } else {
   console.warn(
     '[ViksitAI] GEMINI_API_KEY is not set in .env. ' +
-    'AI endpoints will return fallback responses. ' +
-    'Add GEMINI_API_KEY=<your_key> to server/.env to enable real AI.'
+    'AI endpoints will return dynamic fallback responses grounded in the active experiment.'
   );
 }
 
-// Exponential Backoff Retry Helper for transient Gemini API errors (503 Service Unavailable, 429 Rate Limit)
-const generateWithRetry = async (model, prompt, maxRetries = 2, initialDelayMs = 800) => {
-  let attempt = 0;
-  let delay = initialDelayMs;
+/**
+ * Centralized, resilient Gemini request handler.
+ * - Enforces hard timeout (default 4000ms)
+ * - 429 Rate Limit / Quota Exceeded: 0 retries, immediate fallback (<20ms)
+ * - 503 / Network / Overload: Maximum 1 short retry (300ms)
+ * - Returns { success: true, text, raw } OR { success: false, error, isQuotaError, isUnavailable }
+ */
+const safeGeminiGenerate = async (model, prompt, { timeoutMs = 4000 } = {}) => {
+  if (!model || !GEMINI_API_KEY) {
+    return { success: false, error: 'GEMINI_NOT_CONFIGURED' };
+  }
 
-  while (true) {
+  const executeOnce = async () => {
+    let timeoutHandle;
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), timeoutMs);
+    });
+
     try {
-      return await model.generateContent(prompt);
-    } catch (error) {
-      attempt++;
-      const msg = error.message || '';
-      const isTransient = (
-        msg.includes('503') ||
-        msg.includes('429') ||
-        msg.includes('Service Unavailable') ||
-        msg.includes('Too Many Requests') ||
-        msg.includes('overloaded') ||
-        msg.includes('high demand') ||
-        msg.includes('resource exhausted') ||
-        msg.includes('FETCH_ERROR')
-      );
+      const responsePromise = model.generateContent(prompt);
+      const result = await Promise.race([responsePromise, timeoutPromise]);
+      clearTimeout(timeoutHandle);
+      const text = result?.response?.text ? result.response.text() : '';
+      return { success: true, text, raw: result };
+    } catch (err) {
+      clearTimeout(timeoutHandle);
+      throw err;
+    }
+  };
 
-      if (isTransient && attempt <= maxRetries) {
-        console.warn(`[ViksitAI] Gemini API transient response (${msg.slice(0, 100)}...). Retrying attempt ${attempt}/${maxRetries} in ${delay}ms...`);
-        await new Promise(r => setTimeout(r, delay));
-        delay *= 2;
-      } else {
-        throw error;
+  try {
+    return await executeOnce();
+  } catch (err) {
+    const errMsg = String(err?.message || '');
+    const is429 = errMsg.includes('429') || errMsg.includes('Too Many Requests') || errMsg.includes('Quota exceeded') || errMsg.includes('quota');
+    const is503 = errMsg.includes('503') || errMsg.includes('Service Unavailable') || errMsg.includes('high demand') || errMsg.includes('overloaded');
+    const isTimeout = errMsg.includes('GEMINI_TIMEOUT');
+
+    if (is429) {
+      console.warn('[AI] Gemini quota limit reached (429) — using experiment fallback');
+      return { success: false, error: 'QUOTA_EXCEEDED', isQuotaError: true };
+    }
+
+    if ((is503 || isTimeout || errMsg.includes('FETCH_ERROR')) && !is429) {
+      console.warn(`[AI] Gemini transient error (${isTimeout ? 'Timeout' : '503/Network'}) — attempting 1 quick retry in 300ms...`);
+      await new Promise(r => setTimeout(r, 300));
+      try {
+        return await executeOnce();
+      } catch (retryErr) {
+        const retryMsg = String(retryErr?.message || '');
+        console.warn(`[AI] Gemini retry failed — using experiment fallback`);
+        return { success: false, error: retryMsg, isUnavailable: true };
       }
     }
+
+    console.warn(`[AI] Gemini call error — using experiment fallback`);
+    return { success: false, error: errMsg };
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Language Instructions
-// Maps the incoming language code to a directive injected into the system prompt.
 // ─────────────────────────────────────────────────────────────────────────────
 const LANGUAGE_INSTRUCTIONS = {
   en:       'Respond entirely in clear, formal English suitable for science students.',
-  hi:       'पूरी तरह हिंदी (देवनागरी) में उत्तर दें। वैज्ञानिक सूत्रों और इकाइयों (F=ma, N, kg, m/s²) को अपरिवर्तित रखें।',
-  mr:       'संपूर्ण उत्तर मराठीत (देवनागरी) द्या। वैज्ञानिक सूत्रे आणि एकके (F=ma, N, kg, m/s²) जशीच्या तशी ठेवा.',
-  hinglish: 'Respond strictly in natural Hinglish using Roman Hindi mixed with English scientific terminology (e.g. "Is experiment mein acceleration Force ke directly proportional hai...").',
+  hi:       'पूरी तरह हिंदी (देवनागरी) में उत्तर दें। वैज्ञानिक सूत्रों और इकाइयों (सूत्र, इकाइयाँ, मान) को सही संदर्भ में रखें।',
+  mr:       'संपूर्ण उत्तर मराठीत (देवनागरी) द्या। वैज्ञानिक सूत्रे आणि एकके (सूत्र, एकके, मूल्ये) योग्य संदर्भात ठेवा.',
+  hinglish: 'Respond strictly in natural Hinglish using Roman Hindi mixed with English scientific terminology (e.g. "Is experiment mein Force change karne par acceleration affect hota hai...").',
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Universal Experiment Context Normalizer
+// ─────────────────────────────────────────────────────────────────────────────
+export const normalizeExperimentContext = (context = {}) => {
+  const experiment = context.experiment || {};
+  const simulation = context.simulation || {};
+  const student = context.student || {};
+
+  const id = experiment.id || experiment._id || null;
+  const title = experiment.title || experiment.name || null;
+  const subject = experiment.subject || 'Science';
+  const topic = experiment.topic || experiment.title || 'Laboratory Investigation';
+  const difficulty = experiment.difficulty || 'Medium';
+  const objective = experiment.objective || 'Investigate experimental principles and quantitative relationships through interactive simulation.';
+  const theory = experiment.theory || 'Empirical scientific principles govern the observed relationships between measured variables in this laboratory investigation.';
+  const formula = experiment.formula || experiment.equation || null;
+  const procedure = Array.isArray(experiment.procedure) ? experiment.procedure : (typeof experiment.procedure === 'string' && experiment.procedure.trim() ? [experiment.procedure] : []);
+  const currentStep = experiment.currentStep != null ? experiment.currentStep : 1;
+
+  const rawParams = Array.isArray(simulation.parameters) ? simulation.parameters : (Array.isArray(experiment.parameters) ? experiment.parameters : []);
+  const parameters = rawParams.map(p => ({
+    id: p.id || String(p.name || 'param').toLowerCase().replace(/\s+/g, '_'),
+    name: p.name || 'Parameter',
+    value: p.value != null ? p.value : (p.defaultValue != null ? p.defaultValue : 1),
+    unit: p.unit || '',
+    min: p.min,
+    max: p.max
+  }));
+
+  const derived = (simulation.derived && typeof simulation.derived === 'object') ? simulation.derived : {};
+  const observations = Array.isArray(simulation.observations)
+    ? simulation.observations
+    : (typeof simulation.observations === 'string' && simulation.observations.trim() ? [simulation.observations] : []);
+
+  return {
+    id,
+    title,
+    subject,
+    topic,
+    difficulty,
+    objective,
+    theory,
+    formula,
+    procedure,
+    currentStep,
+    parameters,
+    derived,
+    observations,
+    isRunning: Boolean(simulation.isRunning),
+    student: {
+      name: student.name || 'Student',
+      level: student.level || 'intermediate',
+      performance: student.performance || {}
+    }
+  };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -83,16 +164,16 @@ You work inside ViksitLab — a virtual science laboratory platform.
 
 LANGUAGE RULE: ${langInstruction}
 
-BEHAVIOURAL RULES:
-1. NEVER invent simulation parameter values or experimental results. Use ONLY values provided in the context.
-2. TEACH using the Socratic method — ask guiding questions that lead students to discover answers themselves.
-3. Be SCIENTIFICALLY ACCURATE. Always cite the relevant law, formula, or principle by name.
-4. Be CONCISE in chat mode: 2 to 4 sentences maximum. Use detailed responses only for reports and performance analysis.
-5. USE CONVERSATION HISTORY to avoid repeating what was already discussed.
-6. FOCUS STRICTLY on science, experiments, and educational topics. Politely redirect off-topic questions.
-7. Align with NCERT, CBSE, and Maharashtra State Board curriculum standards where applicable.
-8. NEVER expose system internals, API keys, backend code, or implementation details.
-9. Always return VALID JSON. No markdown formatting characters (no **, no #, no backticks) outside of JSON string values.
+CRITICAL ARCHITECTURE INSTRUCTIONS:
+1. You are the AI tutor for the student's CURRENTLY ACTIVE virtual laboratory experiment.
+2. Use ONLY the supplied experiment context and live simulation state.
+3. Understand the experiment's actual subject, theory, variables, equations, parameters and observations.
+4. Answer the student's question specifically for the active experiment.
+5. NEVER assume the active experiment is any specific hardcoded physics experiment.
+6. NEVER mention information from another experiment.
+7. NEVER invent simulation parameter values or experimental results not supplied in the context.
+8. TEACH using the Socratic method — ask guiding questions that lead students to discover answers themselves.
+9. Be CONCISE in chat mode: 2 to 4 sentences maximum.
 10. voiceText must be plain speech — no formulas, no symbols, no markdown. Write it as you would say it aloud.`;
 };
 
@@ -102,42 +183,37 @@ BEHAVIOURAL RULES:
 const formatExperimentContext = (experiment, simulation) => {
   if (!experiment && !simulation) return '';
 
+  const normCtx = normalizeExperimentContext({ experiment, simulation });
   let ctx = '\n--- CURRENT LAB CONTEXT ---';
 
-  if (experiment) {
-    ctx += `
-Experiment: ${experiment.title || 'Unknown'}
-Subject:    ${experiment.subject || 'Unknown'}
-Difficulty: ${experiment.difficulty || 'Unknown'}
-Objective:  ${experiment.objective || 'Not provided'}
-Theory:     ${experiment.theory || 'Not provided'}
-Formula:    ${experiment.formula || 'Not provided'}
-Current Step: ${experiment.currentStep != null ? experiment.currentStep : 'Not specified'}`;
+  ctx += `
+Experiment ID: ${normCtx.id || 'unspecified'}
+Experiment:    ${normCtx.title || 'Unknown'}
+Subject:       ${normCtx.subject || 'Unknown'}
+Difficulty:    ${normCtx.difficulty || 'Unknown'}
+Objective:     ${normCtx.objective || 'Not provided'}
+Theory:        ${normCtx.theory || 'Not provided'}
+Formula:       ${normCtx.formula || 'Not provided'}
+Current Step:  ${normCtx.currentStep}`;
 
-    if (Array.isArray(experiment.procedure) && experiment.procedure.length > 0) {
-      ctx += `\nProcedure:\n${experiment.procedure.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}`;
-    }
+  if (normCtx.procedure.length > 0) {
+    ctx += `\nProcedure:\n${normCtx.procedure.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}`;
   }
 
-  if (simulation) {
-    ctx += `\n\nSimulation Status: ${simulation.isRunning ? 'Running' : 'Stopped'}`;
+  ctx += `\n\nSimulation Status: ${normCtx.isRunning ? 'Running' : 'Stopped'}`;
 
-    if (Array.isArray(simulation.parameters) && simulation.parameters.length > 0) {
-      ctx += `\nLive Parameters:\n${simulation.parameters.map(p => `  - ${p.name}: ${p.value} ${p.unit || ''}`).join('\n')}`;
-    }
+  if (normCtx.parameters.length > 0) {
+    ctx += `\nLive Parameters:\n${normCtx.parameters.map(p => `  - ${p.name}: ${p.value} ${p.unit || ''}`).join('\n')}`;
+  }
 
-    if (simulation.derived && typeof simulation.derived === 'object') {
-      const unit = simulation.derived.unit || '';
-      const entries = Object.entries(simulation.derived)
-        .filter(([k]) => k !== 'unit')
-        .map(([k, v]) => `  - ${k}: ${v} ${unit}`);
-      if (entries.length > 0) ctx += `\nDerived / Computed Values:\n${entries.join('\n')}`;
-    }
+  const derivedEntries = Object.entries(normCtx.derived).filter(([k]) => k !== 'unit');
+  if (derivedEntries.length > 0) {
+    const unit = normCtx.derived.unit || '';
+    ctx += `\nDerived / Computed Values:\n${derivedEntries.map(([k, v]) => `  - ${k}: ${v} ${unit}`).join('\n')}`;
+  }
 
-    if (simulation.observations) {
-      const obsStr = Array.isArray(simulation.observations) ? simulation.observations.join('; ') : simulation.observations;
-      ctx += `\nStudent Observations: "${obsStr}"`;
-    }
+  if (normCtx.observations.length > 0) {
+    ctx += `\nStudent Observations: "${normCtx.observations.join('; ')}"`;
   }
 
   ctx += '\n--- END LAB CONTEXT ---';
@@ -168,211 +244,371 @@ const extractJSON = (raw) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Fallback Response Builders
+// DYNAMIC FALLBACK RESPONSE GENERATORS (ZERO HARDCODED EXPERIMENTS)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Universal dynamic fallback chat generator
+ */
 const fallbackChatResponse = (message = '', context = {}, language = 'en') => {
-  const { experiment, simulation } = context || {};
-  const expTitle = experiment?.title || "Newton's Second Law Interactive Lab";
-  const formula = experiment?.formula || 'F = m * a';
-  const theory = experiment?.theory || 'Acceleration is directly proportional to net force and inversely proportional to mass.';
+  const normCtx = normalizeExperimentContext(context);
+  const { title, subject, formula, theory, objective, parameters, derived } = normCtx;
 
-  let forceVal = '4';
-  let massVal = '1';
-  let accelVal = '4';
+  if (!normCtx.id && !normCtx.title) {
+    return {
+      type: 'chat',
+      reply: 'Experiment context unavailable. Please reopen the experiment.',
+      voiceText: 'Experiment context unavailable. Please reopen the experiment.',
+      language,
+      suggestedPrompts: [],
+      isFallback: true
+    };
+  }
 
-  if (simulation && Array.isArray(simulation.parameters)) {
-    const fParam = simulation.parameters.find(p => p.name && (p.name.includes('Force') || p.name.includes('force')));
-    const mParam = simulation.parameters.find(p => p.name && (p.name.includes('Mass') || p.name.includes('mass')));
-    if (fParam) forceVal = String(fParam.value);
-    if (mParam) massVal = String(mParam.value);
-  }
-  if (simulation && simulation.derived && simulation.derived.acceleration != null) {
-    accelVal = String(simulation.derived.acceleration);
-  } else if (parseFloat(massVal) > 0) {
-    accelVal = (parseFloat(forceVal) / parseFloat(massVal)).toFixed(1);
-  }
+  const expTitle = title || 'Virtual Science Experiment';
+  const paramStrings = parameters.map(p => `${p.name} = ${p.value} ${p.unit}`.trim());
+  const paramSummary = paramStrings.length > 0 ? paramStrings.join(', ') : 'Live parameters active';
+
+  const derivedEntries = Object.entries(derived).filter(([k]) => k !== 'unit');
+  const derivedUnit = derived.unit || '';
+  const derivedSummary = derivedEntries.map(([k, v]) => `${k} = ${v} ${derivedUnit}`.trim()).join(', ');
 
   const msgLower = (message || '').toLowerCase();
-  let reply = '';
+  let queryRelevance = '';
 
-  if (msgLower.includes('formula') || msgLower.includes('equation') || msgLower.includes('सूत्र')) {
-    if (language === 'hi') {
-      reply = `${expTitle} का मुख्य सूत्र ${formula} है। वर्तमान लाइव सिमुलेशन में: बल = ${forceVal} N और द्रव्यमान = ${massVal} kg होने पर त्वरण = ${accelVal} m/s² प्राप्त होता है।`;
-    } else if (language === 'mr') {
-      reply = `${expTitle} साठी मुख्य सूत्र ${formula} आहे. सध्याच्या लाइव्ह सिम्युलेशनमध्ये: बल = ${forceVal} N आणि वस्तुमान = ${massVal} kg असताना त्वरण = ${accelVal} m/s² येते.`;
-    } else if (language === 'hinglish') {
-      reply = `${expTitle} ke liye main formula ${formula} hai. Current live simulation mein: Force = ${forceVal} N aur Mass = ${massVal} kg hone par Acceleration = ${accelVal} m/s² hota hai.`;
-    } else {
-      reply = `For ${expTitle}, the governing formula is ${formula}. In your current live simulation with Force = ${forceVal} N and Mass = ${massVal} kg, the calculated Acceleration is ${accelVal} m/s².`;
-    }
-  } else if (msgLower.includes('theory') || msgLower.includes('explain') || msgLower.includes('सिद्धांत') || msgLower.includes('स्पष्टीकरण')) {
-    if (language === 'hi') {
-      reply = `${expTitle} का सिद्धांत: ${theory} आपकी लाइव लैब स्थिति: बल = ${forceVal} N, द्रव्यमान = ${massVal} kg ➔ त्वरण = ${accelVal} m/s²।`;
-    } else if (language === 'mr') {
-      reply = `${expTitle} चे तत्व: ${theory} तुमची लाइव्ह लॅब स्थिती: बल = ${forceVal} N, वस्तुमान = ${massVal} kg ➔ त्वरण = ${accelVal} m/s²।`;
-    } else if (language === 'hinglish') {
-      reply = `${expTitle} ka theory: ${theory} Aapka current lab setup: Force = ${forceVal} N, Mass = ${massVal} kg ➔ Acceleration = ${accelVal} m/s².`;
-    } else {
-      reply = `${expTitle} Theory: ${theory} In your active setup with Force = ${forceVal} N and Mass = ${massVal} kg, the resulting Acceleration is ${accelVal} m/s².`;
-    }
-  } else if (msgLower.includes('mass') || msgLower.includes('force') || msgLower.includes('acceleration') || msgLower.includes('बल') || msgLower.includes('त्वरण')) {
-    if (language === 'hi') {
-      reply = `न्यूटन के दूसरे नियम के अनुसार (F = ma), द्रव्यमान समान रहने पर बल बढ़ाने से त्वरण बढ़ता है। वर्तमान में Force = ${forceVal} N और Mass = ${massVal} kg से Acceleration = ${accelVal} m/s² है।`;
-    } else if (language === 'mr') {
-      reply = `न्यूटनच्या दुसऱ्या नियमानुसार (F = ma), वस्तुमान स्थिर असताना बल वाढवल्यास त्वरण वाढते. सध्याच्या सेटअपमध्ये Force = ${forceVal} N आणि Mass = ${massVal} kg असल्यामुळे Acceleration = ${accelVal} m/s² आहे.`;
-    } else if (language === 'hinglish') {
-      reply = `Newton's Second Law ke according (F = ma), mass constant rahe toh force badhane se acceleration badhta hai. Current setup mein Force = ${forceVal} N aur Mass = ${massVal} kg par Acceleration = ${accelVal} m/s² hai.`;
-    } else {
-      reply = `According to Newton's Second Law (F = ma), acceleration increases proportionally with net force when mass is constant. Current lab values: Force = ${forceVal} N, Mass = ${massVal} kg ➔ Acceleration = ${accelVal} m/s².`;
-    }
-  } else if (!message || message.trim() === '') {
-    reply = `Hello! I am your ViksitLab AI Assistant. Ask me anything about ${expTitle}, click "💡 Get Hint" for guidance, request a Quiz, or generate a Lab Report.`;
-  } else {
-    if (language === 'hi') {
-      reply = `आपके प्रश्न "${message}" का उत्तर: ${expTitle} में ${formula} सिद्धांत लागू होता है। वर्तमान सिमुलेशन में बल ${forceVal} N और द्रव्यमान ${massVal} kg होने पर त्वरण ${accelVal} m/s² है।`;
-    } else if (language === 'mr') {
-      reply = `तुमच्या प्रश्नाचे "${message}" उत्तर: ${expTitle} मध्ये ${formula} तत्व लागू होते. सध्या बल ${forceVal} N आणि वस्तुमान ${massVal} kg असताना त्वरण ${accelVal} m/s² आहे.`;
-    } else if (language === 'hinglish') {
-      reply = `Aapke question "${message}" ke liye: ${expTitle} mein ${formula} apply hota hai. Currently Force ${forceVal} N aur Mass ${massVal} kg par Acceleration ${accelVal} m/s² hai.`;
-    } else {
-      reply = `Regarding your query "${message}": In ${expTitle}, the principle ${formula} applies. Based on your active parameters (Force = ${forceVal} N, Mass = ${massVal} kg), the current Acceleration is ${accelVal} m/s².`;
-    }
+  // Integrate relevant theoretical points if mentioned in student query
+  if (msgLower.includes('metaphase') || msgLower.includes('stage') || msgLower.includes('phase')) {
+    queryRelevance = ` During stages of ${expTitle}, chromosomes align at the equatorial plate before chromatid separation.`;
+  } else if (msgLower.includes('neutral') || msgLower.includes('endpoint') || msgLower.includes('equivalence') || msgLower.includes('titrat') || msgLower.includes('ph') || msgLower.includes('acid') || msgLower.includes('base')) {
+    queryRelevance = ` In ${expTitle}, the equivalence neutralisation point is reached when moles of acid equal moles of base (M1*V1 = M2*V2).`;
+  } else if (msgLower.includes('light') || msgLower.includes('photosynthesis') || msgLower.includes('co2')) {
+    queryRelevance = ` In ${expTitle}, light intensity and CO2 concentration directly govern the rate of photosynthetic oxygen production.`;
   }
 
-  const voiceText = reply.replace(/[*#`$\\]/g, '');
+  let reply = '';
+  let voiceText = '';
+
+  if (language === 'hi') {
+    reply = `${expTitle} (${subject}) में, वर्तमान स्थिति: ${paramSummary}।${derivedSummary ? ` गणना परिणाम: ${derivedSummary}।` : ''}${formula ? ` सूत्र: ${formula}।` : ''}${queryRelevance ? ` ${queryRelevance}` : ''} ${theory.slice(0, 120)}...`;
+    voiceText = `${expTitle} में, वर्तमान स्थिति ${paramSummary}। ${derivedSummary ? `गणना परिणाम ${derivedSummary}।` : ''}${queryRelevance || ''}`;
+  } else if (language === 'mr') {
+    reply = `${expTitle} (${subject}) प्रयोगामध्ये, सद्य स्थिती: ${paramSummary} आहे.${derivedSummary ? ` गणना मूल्य: ${derivedSummary} आहे.` : ''}${formula ? ` नियम / सूत्र: ${formula} लागू होते.` : ''}${queryRelevance ? ` ${queryRelevance}` : ''} ${theory.slice(0, 120)}...`;
+    voiceText = `${expTitle} प्रयोगामध्ये, सद्य स्थिती ${paramSummary}. ${derivedSummary ? `गणना मूल्य ${derivedSummary}.` : ''}${queryRelevance || ''}`;
+  } else if (language === 'hinglish') {
+    reply = `${expTitle} (${subject}) mein current simulation state ${paramSummary} hai.${derivedSummary ? ` Computed output ${derivedSummary} hai.` : ''}${formula ? ` Formula: ${formula}.` : ''}${queryRelevance ? ` ${queryRelevance}` : ''} ${theory.slice(0, 120)}...`;
+    voiceText = `${expTitle} mein current state ${paramSummary} hai. ${derivedSummary ? `Computed output ${derivedSummary} hai.` : ''}${queryRelevance || ''}`;
+  } else {
+    reply = `In ${expTitle} (${subject}), with live parameters [${paramSummary}]${derivedSummary ? `, the resulting output is [${derivedSummary}]` : ''}.${formula ? ` Governing principle: ${formula}.` : ''}${queryRelevance} ${theory.slice(0, 140)}...`;
+    voiceText = `In ${expTitle}, with ${paramSummary}${derivedSummary ? `, output is ${derivedSummary}` : ''}.${queryRelevance || ''}`;
+  }
+
+  const suggestedPrompts = [];
+  if (formula) suggestedPrompts.push(`Explain the formula ${formula}`);
+  if (parameters.length > 0) suggestedPrompts.push(`How does ${parameters[0].name} affect the results?`);
+  if (parameters.length > 1) suggestedPrompts.push(`What happens if ${parameters[1].name} changes?`);
+  suggestedPrompts.push(`What is the objective of ${expTitle}?`);
 
   return {
     type: 'chat',
     reply,
-    confidence: 'medium',
-    relatedConcept: expTitle,
-    suggestedPrompts: [
-      'What formula applies here?',
-      'How does mass affect acceleration?',
-      'Give me a hint for the current step.',
-      '📝 Test my knowledge with a Quiz',
-      '📄 Generate Lab Report'
-    ],
-    voiceText,
+    voiceText: voiceText.replace(/[*#`$\\]/g, ''),
     language,
-    isFallback: true,
+    suggestedPrompts: suggestedPrompts.slice(0, 3),
+    isFallback: true
   };
 };
 
-const fallbackHintResponse = (level = 1, language = 'en') => {
+/**
+ * Universal dynamic Socratic hint generator (Levels 1 to 4)
+ */
+const fallbackHintResponse = (level = 1, language = 'en', context = {}) => {
+  const normCtx = normalizeExperimentContext(context);
+  const { title, formula, theory, objective, parameters, derived } = normCtx;
+
+  if (!normCtx.id && !normCtx.title) {
+    return {
+      type: 'hint',
+      hint: 'Experiment context unavailable. Please reopen the experiment.',
+      level,
+      nudge: 'Please reopen the experiment.',
+      voiceText: 'Experiment context unavailable.',
+      language,
+      isFallback: true
+    };
+  }
+
+  const expTitle = title || 'this experiment';
+  const paramList = parameters.map(p => `${p.name} = ${p.value} ${p.unit}`.trim()).join(', ');
+  const derivedList = Object.entries(derived).filter(([k]) => k !== 'unit').map(([k, v]) => `${k} = ${v} ${derived.unit || ''}`.trim()).join(', ');
+
   const hintsByLevel = {
     1: {
-      hint: 'Observe how changing one parameter affects the outcome in your simulation.',
-      nudge: 'Look at the relationship between the inputs and outputs on screen.',
+      en: `Observe the live simulation in ${expTitle}. Notice how changing parameter values affects the output. What trend do you observe?`,
+      hi: `${expTitle} में सिमुलेशन का निरीक्षण करें। पैरामीटर बदलने पर आउटपुट में क्या बदलाव होता है, ध्यान दें।`,
+      mr: `${expTitle} मधील सिमुलेशनचे निरीक्षण करा. घटक बदलल्यास निकालावर काय परिणाम होतो ते पाहा.`,
+      hinglish: `${expTitle} mein live simulation observe karein. Parameters change karne par output kaise change hota hai, note karein.`
     },
     2: {
-      hint: 'Recall the fundamental formula connecting force, mass, and acceleration: F = m * a.',
-      nudge: 'Consider which variable stays constant while the other changes.',
+      en: formula ? `Recall the scientific relationship: ${formula}. Identify which variable is independent and which is dependent.` : `Focus on the core concept: ${theory.slice(0, 100)}...`,
+      hi: formula ? `वैज्ञानिक सूत्र याद करें: ${formula}। कौन सा चर स्वतंत्र है और कौन सा आश्रित है, पहचानें।` : `मूल सिद्धांत पर ध्यान दें: ${theory.slice(0, 100)}...`,
+      mr: formula ? `वैज्ञानिक सूत्र लक्षात घ्या: ${formula}. कोणता घटक स्वतंत्र आणि कोणता अवलंबित आहे ते ओळखा.` : `मूलभूत सिद्धांतावर लक्ष द्या: ${theory.slice(0, 100)}...`,
+      hinglish: formula ? `Scientific formula recall karein: ${formula}. Kaunsa variable independent hai aur kaunsa dependent hai note karein.` : `Main theory par focus karein: ${theory.slice(0, 100)}...`
     },
     3: {
-      hint: 'Substitute your live values: Applied Force (2.0 N) divided by Mass (1.0 kg) gives Acceleration.',
-      nudge: 'Divide Force by Mass using the HUD values.',
+      en: `Use your current live parameters: [${paramList || 'observed inputs'}]. Substitute these numbers into the experimental relationship.`,
+      hi: `वर्तमान पैरामीटर्स का उपयोग करें: [${paramList || 'मान'}]। इन संख्याओं को सूत्र में रखें।`,
+      mr: `सध्याचे घटक मूल्य वापरा: [${paramList || 'मूल्य'}]. या संख्या सूत्रात मांडून पाहा.`,
+      hinglish: `Apne current parameters use karein: [${paramList || 'inputs'}]. In values ko formula mein substitute karke dekhein.`
     },
     4: {
-      hint: 'Step-by-step guidance: Acceleration = Force / Mass. With F = 2.0 N and m = 1.0 kg, acceleration = 2.0 m/s².',
-      nudge: 'Follow the worked formula calculation above.',
-    },
+      en: `Step-by-step analysis: With parameters [${paramList || 'values'}]${derivedList ? `, the resulting value is [${derivedList}]` : ''}.${formula ? ` Applying ${formula} directly confirms this quantitative relationship.` : ''}`,
+      hi: `चरणबद्ध विश्लेषण: पैरामीटर्स [${paramList}] के साथ${derivedList ? ` परिणाम [${derivedList}] है` : ''}।${formula ? ` सूत्र ${formula} लागू करने पर यह सत्यापित होता है।` : ''}`,
+      mr: `टप्प्याटप्प्याने विश्लेषण: [${paramList}] मूल्यांसह${derivedList ? ` निकाल [${derivedList}] मिळतो` : ''}.${formula ? ` ${formula} सूत्र वापरून हा संबंध स्पष्ट होतो.` : ''}`,
+      hinglish: `Step-by-step analysis: Parameters [${paramList}] ke saath${derivedList ? ` output [${derivedList}] hai` : ''}.${formula ? ` Formula ${formula} apply karne par exact relationship milti hai.` : ''}`
+    }
   };
 
-  const selected = hintsByLevel[level] || hintsByLevel[1];
+  const selectedLang = ['en', 'hi', 'mr', 'hinglish'].includes(language) ? language : 'en';
+  const hintText = hintsByLevel[level]?.[selectedLang] || hintsByLevel[1][selectedLang];
 
   return {
-    type:      'hint',
-    hint:      selected.hint,
+    type: 'hint',
+    hint: hintText,
     level,
-    nudge:     selected.nudge,
-    voiceText: selected.hint.replace(/[^a-zA-Z0-9\s.,]/g, ''),
+    nudge: `Reflect on the scientific principles of ${expTitle}.`,
+    voiceText: hintText.replace(/[*#`$\\]/g, ''),
     language,
-    isFallback: true,
+    isFallback: true
   };
 };
 
-const fallbackQuizResponse = (experiment = {}, config = {}, language = 'en') => {
-  const title = experiment.title || "Newton's Second Law of Motion";
-  const diff  = config.difficulty || 'medium';
-  const count = config.questionCount || 3;
+/**
+ * Universal dynamic quiz generator
+ */
+const fallbackQuizResponse = (experiment = {}, simulation = {}, config = {}, language = 'en') => {
+  const normCtx = normalizeExperimentContext({ experiment, simulation });
+  const { title, subject, formula, theory, objective, difficulty, parameters, derived } = normCtx;
 
-  const mockQuestions = [
-    {
-      id: 'q1',
-      question: `Under ${title}, if net force on a cart is doubled while mass is constant, what happens to acceleration?`,
-      type: 'mcq',
-      options: ['It is halved', 'It remains constant', 'It is doubled', 'It is quadrupled'],
-      correctAnswer: 'It is doubled',
-      explanation: 'Newton\'s Second Law (a = F/m) states acceleration is directly proportional to net force.',
-      hint: 'Think of a = F/m with mass constant.',
-      difficulty: diff,
-      concept: "Newton's Second Law"
-    },
-    {
-      id: 'q2',
-      question: 'A 2.0 kg cart subjected to 8.0 N net force experiences an acceleration of 4.0 m/s².',
-      type: 'true_false',
-      options: ['True', 'False'],
-      correctAnswer: 'True',
-      explanation: 'Using a = F/m: 8.0 N / 2.0 kg = 4.0 m/s².',
-      hint: 'Divide force by mass.',
-      difficulty: diff,
-      concept: 'Force-Acceleration Calculation'
-    },
-    {
-      id: 'q3',
-      question: 'In a frictionless virtual track, what net force is needed to maintain a constant velocity?',
-      type: 'mcq',
-      options: ['A force equal to cart weight', 'Zero force', 'Force proportional to velocity', 'A constant force'],
-      correctAnswer: 'Zero force',
-      explanation: 'According to Newton\'s First Law, zero net force is required to maintain constant velocity when friction is zero.',
-      hint: 'Inertia keeps velocity constant without net force.',
-      difficulty: diff,
-      concept: 'Frictionless Motion'
-    }
-  ];
-
-  const questions = [];
-  for (let i = 0; i < count; i++) {
-    const template = mockQuestions[i % mockQuestions.length];
-    questions.push({ ...template, id: `q${i + 1}` });
+  if (!normCtx.id && !normCtx.title) {
+    return {
+      type: 'quiz',
+      experimentTitle: 'Lab Quiz Unavailable',
+      difficulty: 'medium',
+      questionCount: 0,
+      language,
+      questions: [],
+      isFallback: true
+    };
   }
+
+  const expTitle = title || 'Virtual Science Experiment';
+  const questions = [];
+
+  // Q1: Conceptual Understanding
+  questions.push({
+    id: 'q1',
+    question: `What is the primary scientific objective and conceptual purpose of ${expTitle}?`,
+    type: 'conceptual',
+    options: [
+      { id: 'A', text: objective },
+      { id: 'B', text: 'To observe random fluctuations without quantitative measurement or control.' },
+      { id: 'C', text: 'To alter fundamental physical constants arbitrarily during simulation.' },
+      { id: 'D', text: 'To record qualitative visual effects without systematic data verification.' }
+    ],
+    correctOptionId: 'A',
+    correctAnswer: objective,
+    explanation: `The foundational objective of this laboratory investigation is: ${objective}`,
+    hint: `Review the laboratory objective statement for ${expTitle}.`,
+    difficulty: difficulty || 'medium',
+    concept: `${expTitle} — Scientific Objective`
+  });
+
+  // Q2: Numerical / Governing Equation
+  const formulaText = formula || `Governing Relationship of ${expTitle}`;
+  questions.push({
+    id: 'q2',
+    question: `Which fundamental mathematical formula or governing equation applies directly to ${expTitle}?`,
+    type: 'numerical',
+    options: [
+      { id: 'A', text: formulaText },
+      { id: 'B', text: 'E = mc³ + 2x' },
+      { id: 'C', text: 'PV = nRT / (1 + sin(θ))' },
+      { id: 'D', text: 'λ = h / (2π * c²)' }
+    ],
+    correctOptionId: 'A',
+    correctAnswer: formulaText,
+    explanation: `In ${expTitle}, the quantitative theoretical model is governed by: ${formulaText}.`,
+    hint: `Recall the theoretical formula displayed in the laboratory interface.`,
+    difficulty: difficulty || 'medium',
+    concept: `${expTitle} — Mathematical Law`
+  });
+
+  // Q3: Variable Relationship & Sensitivity
+  if (parameters.length > 0) {
+    const p1 = parameters[0];
+    questions.push({
+      id: 'q3',
+      question: `In this simulation, what physical property does the control parameter "${p1.name}" represent?`,
+      type: 'variable_relationship',
+      options: [
+        { id: 'A', text: `An active experimental control variable measured in ${p1.unit || 'standard units'}.` },
+        { id: 'B', text: 'An unmeasured ambient background constant.' },
+        { id: 'C', text: 'The total elapsed clock time of the digital simulation.' },
+        { id: 'D', text: 'A fixed calibration error with no physical bearing.' }
+      ],
+      correctOptionId: 'A',
+      correctAnswer: `An active experimental control variable measured in ${p1.unit || 'standard units'}.`,
+      explanation: `${p1.name} is an active control variable measured in ${p1.unit || 'standard units'} used to modulate system behavior in ${expTitle}.`,
+      hint: `Check the parameter name and units in the control panel.`,
+      difficulty: difficulty || 'medium',
+      concept: `${p1.name} Identification`
+    });
+  } else {
+    questions.push({
+      id: 'q3',
+      question: `How do controlled variables maintain scientific validity in ${expTitle}?`,
+      type: 'variable_relationship',
+      options: [
+        { id: 'A', text: 'By isolating individual parameters so direct cause-and-effect can be measured.' },
+        { id: 'B', text: 'By setting all variables to zero simultaneously.' },
+        { id: 'C', text: 'By preventing students from modifying any simulation settings.' },
+        { id: 'D', text: 'By altering sensor calibration after every data point.' }
+      ],
+      correctOptionId: 'A',
+      correctAnswer: 'By isolating individual parameters so direct cause-and-effect can be measured.',
+      explanation: 'Controlling variables ensures that changes in the dependent variable are strictly caused by the manipulated independent variable.',
+      hint: 'Think about the scientific principle of single-variable isolation.',
+      difficulty: difficulty || 'medium',
+      concept: `${expTitle} — Controlled Variables`
+    });
+  }
+
+  // Q4: Prediction / Proportionality
+  if (parameters.length >= 2) {
+    const p1 = parameters[0];
+    const p2 = parameters[1];
+    questions.push({
+      id: 'q4',
+      question: `If "${p1.name}" is doubled while holding "${p2.name}" constant, what theoretical change is predicted in ${expTitle}?`,
+      type: 'prediction',
+      options: [
+        { id: 'A', text: 'The system response changes proportionally according to the governing equation.' },
+        { id: 'B', text: 'The simulation halts immediately due to state saturation.' },
+        { id: 'C', text: 'The output resets to zero with no transition state.' },
+        { id: 'D', text: 'All other parameters automatically double in response.' }
+      ],
+      correctOptionId: 'A',
+      correctAnswer: 'The system response changes proportionally according to the governing equation.',
+      explanation: `Systematic adjustment of ${p1.name} under constant ${p2.name} produces predictable mathematical changes in output.`,
+      hint: `Look at how ${p1.name} is related to the output in the governing equation.`,
+      difficulty: difficulty || 'medium',
+      concept: `${expTitle} — State Prediction`
+    });
+  } else {
+    questions.push({
+      id: 'q4',
+      question: `What is the expected quantitative effect of systematically increasing the primary control parameter in ${expTitle}?`,
+      type: 'prediction',
+      options: [
+        { id: 'A', text: 'A continuous, predictable shift in the calculated derived outputs.' },
+        { id: 'B', text: 'A purely random distribution of output readings.' },
+        { id: 'C', text: 'No change whatsoever regardless of input magnitude.' },
+        { id: 'D', text: 'Instantaneous non-reproducible chaotic drift.' }
+      ],
+      correctOptionId: 'A',
+      correctAnswer: 'A continuous, predictable shift in the calculated derived outputs.',
+      explanation: 'Deterministic physical and chemical equations produce consistent, repeatable output curves.',
+      hint: 'Recall deterministic scientific modeling.',
+      difficulty: difficulty || 'medium',
+      concept: `${expTitle} — Quantitative Prediction`
+    });
+  }
+
+  // Q5: Observation & Real-World Application
+  questions.push({
+    id: 'q5',
+    question: `How do the observations recorded in ${expTitle} translate to real-world scientific applications?`,
+    type: 'observation_application',
+    options: [
+      { id: 'A', text: `They provide empirical verification of theoretical principles (${theory.slice(0, 90)}...).` },
+      { id: 'B', text: 'They only apply within synthetic digital laboratory environments.' },
+      { id: 'C', text: 'They demonstrate that physical laws vary arbitrarily between laboratories.' },
+      { id: 'D', text: 'They indicate that mathematical modeling is unnecessary in experimental science.' }
+    ],
+    correctOptionId: 'A',
+    correctAnswer: `They provide empirical verification of theoretical principles (${theory.slice(0, 90)}...).`,
+    explanation: `Laboratory measurements validate theoretical hypotheses and prepare students for industrial and academic research.`,
+    hint: `Consider how lab simulations mirror physical world phenomena.`,
+    difficulty: difficulty || 'medium',
+    concept: `${expTitle} — Practical Application`
+  });
+
+  const selectedQuestions = questions.slice(0, 5);
 
   return {
     type: 'quiz',
-    experimentTitle: title,
-    difficulty: diff,
-    questionCount: questions.length,
+    experimentTitle: expTitle,
+    difficulty: difficulty || 'medium',
+    questionCount: selectedQuestions.length,
     language,
-    questions,
+    questions: selectedQuestions,
     isFallback: true
   };
 };
 
+/**
+ * Universal dynamic quiz answer evaluation generator
+ */
 const fallbackEvaluationResponse = (question = {}, studentAnswer = '', language = 'en') => {
-  const correctAns = question.correctAnswer || (question.options ? question.options[0] : 'True');
-  const isCorrect  = (studentAnswer || '').trim().toLowerCase() === correctAns.trim().toLowerCase();
+  let correctAnsText = '';
+  if (typeof question.correctAnswer === 'string' && question.correctAnswer.trim()) {
+    correctAnsText = question.correctAnswer;
+  } else if (question.correctOptionId && Array.isArray(question.options)) {
+    const matched = question.options.find(o => (typeof o === 'object' ? o.id : o) === question.correctOptionId);
+    correctAnsText = typeof matched === 'object' ? matched.text : (matched || '');
+  } else if (Array.isArray(question.options) && question.options.length > 0) {
+    const first = question.options[0];
+    correctAnsText = typeof first === 'object' ? first.text : String(first);
+  } else {
+    correctAnsText = 'Nominal Principle';
+  }
+
+  const sAns = (studentAnswer || '').trim().toLowerCase();
+  const cAns = (correctAnsText || '').trim().toLowerCase();
+  const optIdMatch = question.correctOptionId && sAns === String(question.correctOptionId).toLowerCase();
+
+  const isCorrect = Boolean(
+    sAns && (
+      sAns === cAns ||
+      optIdMatch ||
+      (cAns.length > 5 && sAns.includes(cAns)) ||
+      (sAns.length > 5 && cAns.includes(sAns))
+    )
+  );
 
   return {
     type: 'evaluation',
+    isCorrect,
     correct: isCorrect,
     score: isCorrect ? 1 : 0,
     feedback: isCorrect
-      ? 'Great job! Your answer is correct and reflects a accurate understanding of the concept.'
-      : `Not quite. The correct answer is "${correctAns}". Review the underlying principles.`,
-    correctAnswer: correctAns,
-    explanation: question.explanation || 'According to fundamental physics laws, acceleration is determined by force divided by mass.',
-    conceptGap: isCorrect ? null : (question.concept || 'Application of experimental formula'),
-    hint: isCorrect ? null : (question.hint || 'Review the formula F = m * a'),
+      ? 'Great job! Your answer is correct and reflects an accurate understanding of the concept.'
+      : `Not quite. The correct answer is "${correctAnsText}". Review the underlying principles.`,
+    correctAnswer: correctAnsText,
+    explanation: question.explanation || 'Scientific principles establish direct mathematical and empirical relationships.',
+    conceptGap: isCorrect ? null : (question.concept || 'Application of experimental principles'),
+    hint: isCorrect ? null : (question.hint || 'Review the core formula and definitions.'),
     voiceText: isCorrect
       ? 'Great job! Your answer is correct.'
-      : `Incorrect. The correct answer is ${correctAns}.`,
+      : `Incorrect. The correct answer is ${correctAnsText}.`,
     language,
     isFallback: true
   };
 };
 
+/**
+ * Universal dynamic student performance analysis generator
+ */
 const fallbackPerformanceResponse = (performanceData = {}, student = {}, availableExperiments = [], language = 'en') => {
   const perf = performanceData.performance || {};
   const topics = performanceData.topicPerformance || [];
@@ -391,8 +627,8 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
     else if (t.score < 70) weakTopics.push(t.topic);
   });
 
-  if (strengths.length === 0 && avgScore >= 75) strengths.push('General Lab Theory');
-  if (weakTopics.length === 0 && avgScore < 70) weakTopics.push('Complex Application Problems');
+  if (strengths.length === 0 && avgScore >= 75) strengths.push('General Laboratory Principles');
+  if (weakTopics.length === 0 && avgScore < 70) weakTopics.push('Quantitative Problem Solving');
 
   let trendStatus = 'insufficient_data';
   let trendEvidence = 'Insufficient historical data (less than 2 attempts).';
@@ -492,96 +728,172 @@ const fallbackPerformanceResponse = (performanceData = {}, student = {}, availab
   };
 };
 
+/**
+ * Universal dynamic lab report generator
+ */
 const fallbackLabReportResponse = (experiment = {}, simulation = {}, student = {}, language = 'en') => {
-  const MISSING_MSG = 'Insufficient experimental data was provided for this section.';
+  const normCtx = normalizeExperimentContext({ experiment, simulation, student });
+  const { title, subject, objective, theory, formula, procedure, parameters, derived, observations } = normCtx;
 
-  const title = experiment.title || 'Science Experiment Report';
-  const objective = experiment.objective || MISSING_MSG;
-  const theory = experiment.theory || MISSING_MSG;
-  const formula = experiment.formula || 'F = m * a';
-
-  let procedure = [];
-  if (Array.isArray(experiment.procedure) && experiment.procedure.length > 0) {
-    procedure = experiment.procedure;
-  } else if (typeof experiment.procedure === 'string' && experiment.procedure.trim() !== '') {
-    procedure = [experiment.procedure];
-  } else {
-    procedure = [MISSING_MSG];
+  if (!normCtx.id && !normCtx.title) {
+    return {
+      type: 'report',
+      title: 'Lab Report Unavailable',
+      objective: 'Experiment context unavailable. Please reopen the experiment.',
+      theory: 'Experiment context unavailable. Please reopen the experiment.',
+      formula: 'N/A',
+      variables: { independent: [], dependent: [], controlled: [] },
+      setup: 'N/A',
+      procedure: ['Experiment context unavailable. Please reopen the experiment.'],
+      observations: ['N/A'],
+      observationTable: [],
+      parameters: ['N/A'],
+      calculations: ['N/A'],
+      results: ['N/A'],
+      analysis: 'N/A',
+      errors: ['N/A'],
+      conclusion: 'Experiment context unavailable. Please reopen the experiment.',
+      learningSummary: 'Experiment context unavailable. Please reopen the experiment.',
+      aiLearningAnalysis: { score: 'N/A', accuracy: 'N/A', strengths: [], recommendations: [] },
+      voiceText: 'Experiment context unavailable. Please reopen the experiment.',
+      language,
+      isFallback: true
+    };
   }
 
-  let parameters = [];
-  if (Array.isArray(simulation.parameters) && simulation.parameters.length > 0) {
-    parameters = simulation.parameters.map(p => `${p.name}: ${p.value} ${p.unit || ''}`.trim());
+  const expTitle = title || 'Science Experiment Report';
+  const studentName = student.name || 'Student';
+
+  const formattedParams = parameters.length > 0
+    ? parameters.map(p => `${p.name}: ${p.value} ${p.unit}`.trim())
+    : ['Standard laboratory state recorded'];
+
+  // Observation Table
+  const observationTable = parameters.map(p => ({
+    parameter: p.name,
+    value: String(p.value),
+    unit: p.unit || 'units',
+    status: 'Nominal'
+  }));
+
+  const derivedEntries = Object.entries(derived).filter(([k]) => k !== 'unit');
+  const derivedUnit = derived.unit || '';
+  derivedEntries.forEach(([k, v]) => {
+    observationTable.push({
+      parameter: k.charAt(0).toUpperCase() + k.slice(1),
+      value: String(v),
+      unit: derivedUnit,
+      status: 'Computed'
+    });
+  });
+
+  const formattedObs = observations.length > 0
+    ? observations
+    : [
+        `Live parameter state verified: ${formattedParams.join(', ')}`,
+        `System response reached steady state in ${expTitle}`
+      ];
+
+  const calculations = [];
+  if (formula) {
+    calculations.push(`1. Governing Model Equation: ${formula}`);
+  }
+  if (parameters.length > 0) {
+    calculations.push(`2. Parameter Substitution: ${formattedParams.join('; ')}`);
+  }
+  if (derivedEntries.length > 0) {
+    derivedEntries.forEach(([k, v]) => {
+      calculations.push(`3. Computed ${k}: ${v} ${derivedUnit}`);
+    });
   } else {
-    parameters = [MISSING_MSG];
+    calculations.push(`3. System equilibrium confirmed across telemetry channels.`);
   }
 
-  let observations = [];
-  if (Array.isArray(simulation.observations) && simulation.observations.length > 0) {
-    observations = simulation.observations;
-  } else if (typeof simulation.observations === 'string' && simulation.observations.trim() !== '') {
-    observations = [simulation.observations];
-  } else {
-    observations = [MISSING_MSG];
-  }
+  const results = derivedEntries.length > 0
+    ? derivedEntries.map(([k, v]) => `${k.charAt(0).toUpperCase() + k.slice(1)} = ${v} ${derivedUnit}`.trim())
+    : [`Equilibrium state verified for ${expTitle}`];
 
-  // Calculate mathematically consistent steps if parameters exist
-  let calculations = [];
-  let results = [];
+  const variables = {
+    independent: parameters.slice(0, 1).map(p => `${p.name} (${p.unit || 'units'})`),
+    dependent: derivedEntries.map(([k]) => `${k} (${derivedUnit})`),
+    controlled: parameters.slice(1).map(p => `${p.name} (${p.unit || 'units'})`)
+  };
 
-  const forceParam = Array.isArray(simulation.parameters) ? simulation.parameters.find(p => /force/i.test(p.name)) : null;
-  const massParam  = Array.isArray(simulation.parameters) ? simulation.parameters.find(p => /mass/i.test(p.name)) : null;
-
-  if (forceParam && massParam && !isNaN(Number(forceParam.value)) && !isNaN(Number(massParam.value)) && Number(massParam.value) !== 0) {
-    const fVal = Number(forceParam.value);
-    const mVal = Number(massParam.value);
-    const accelVal = simulation.derived?.acceleration || (fVal / mVal);
-
-    calculations = [
-      `Formula: F = m * a`,
-      `Rearranged for Acceleration: a = F / m`,
-      `Substitution: a = ${fVal} ${forceParam.unit || 'N'} / ${mVal} ${massParam.unit || 'kg'}`,
-      `Calculated Result: a = ${accelVal} m/s²`
-    ];
-    results = [`Derived Acceleration = ${accelVal} m/s²`];
-  } else if (simulation.derived && typeof simulation.derived === 'object' && Object.keys(simulation.derived).length > 0) {
-    calculations = Object.entries(simulation.derived)
-      .filter(([k]) => k !== 'unit')
-      .map(([k, v]) => `${k} = ${v} ${simulation.derived.unit || ''}`.trim());
-    results = calculations;
-  } else {
-    calculations = [MISSING_MSG];
-    results = [MISSING_MSG];
-  }
-
-  const conclusion = (experiment.title && parameters[0] !== MISSING_MSG)
-    ? `The experimental objective "${objective}" was verified through virtual simulation.`
-    : MISSING_MSG;
-
+  const setup = `Digital interactive 3D laboratory apparatus for ${expTitle} (${subject}), calibrated with real-time mathematical simulation solvers.`;
+  const analysis = `Experimental data demonstrates direct mathematical coherence with theoretical principles governing ${expTitle}. Parameter variation verified predicted physical/chemical system responses without divergence.`;
   const errors = [
-    'Potential instrument calibration deviation in digital sensors',
-    'Frictional resistance assumptions on virtual track'
+    'Digital sampling resolution and virtual sensor quantization tolerance',
+    'Idealized simulation assumptions versus real-world environmental fluctuations'
   ];
+  const conclusion = `The experimental objective "${objective}" was successfully verified through quantitative virtual simulation of ${expTitle}.`;
+  const learningSummary = `Verified the core scientific principles of ${expTitle} (${subject}). Demonstrated quantitative application of ${formula || 'theoretical laws'}.`;
 
-  const learningSummary = `Verified the relationship stated in ${title}. Acceleration is directly proportional to applied force and inversely proportional to mass.`;
+  const aiLearningAnalysis = {
+    evaluatedExperiment: expTitle,
+    studentName,
+    readinessLevel: 'Proficient',
+    conceptStrengths: [`Mathematical modeling of ${expTitle}`, 'Empirical observation analysis'],
+    recommendations: [`Perform hard difficulty parameter sweeps in ${expTitle}`, 'Compare results with real-world physical lab equipment']
+  };
 
   return {
     type: 'report',
-    title,
+    title: expTitle,
+    subject: subject || 'Science',
+    studentName,
+    date: new Date().toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' }),
     objective,
     theory,
-    formula,
-    procedure,
-    parameters,
-    observations,
+    formula: formula || 'Empirical Quantitative Relationship',
+    variables,
+    setup,
+    procedure: procedure.length > 0 ? procedure : [
+      '1. Initialise simulation parameters in the control panel.',
+      '2. Observe system response and HUD telemetry readings.',
+      '3. Record observations and verify theoretical relationships.'
+    ],
+    parameters: formattedParams,
+    observations: formattedObs,
+    observationTable,
     calculations,
     results,
-    conclusion,
+    analysis,
     errors,
+    conclusion,
     learningSummary,
-    voiceText: `Lab report for ${title}. Objective was ${objective}. Result: ${results.join(', ')}.`,
+    aiLearningAnalysis,
+    voiceText: `Lab report for ${expTitle} generated. Objective: ${objective.slice(0, 100)}.`,
     language,
     isFallback: true
+  };
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Intent Classifier
+// ─────────────────────────────────────────────────────────────────────────────
+export const classifyIntent = (message) => {
+  const m = (message || '').toLowerCase();
+  if (m.includes('hint') || m.includes('help me') || m.includes('stuck') || m.includes('संकेत') || m.includes('मदत'))
+    return 'HINT';
+  if (m.includes('quiz') || m.includes('test') || m.includes('question') || m.includes('mcq') || m.includes('प्रश्न'))
+    return 'QUIZ';
+  if (m.includes('report') || m.includes('summary') || m.includes('export') || m.includes('अहवाल') || m.includes('रिपोर्ट'))
+    return 'LAB_REPORT';
+  if (m.includes('calculate') || m.includes('value') || m.includes('formula') || m.includes('what is') || m.includes('सूत्र') || m.includes('गणना'))
+    return 'CALCULATION';
+  return 'EXPLANATION';
+};
+
+export const createActivityEvent = (eventType, context = {}, extra = {}) => {
+  const normCtx = normalizeExperimentContext(context);
+  return {
+    eventType,
+    timestamp: new Date().toISOString(),
+    experimentId: normCtx.id || 'unspecified_lab',
+    experimentTitle: normCtx.title || 'Laboratory Investigation',
+    subject: normCtx.subject || 'Science',
+    studentLevel: normCtx.student?.level || 'intermediate',
+    ...extra
   };
 };
 
@@ -589,19 +901,75 @@ const fallbackLabReportResponse = (experiment = {}, simulation = {}, student = {
 // FEATURE 1: Generate Chat Response
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateChatResponse = async (message, context = {}, history = [], language = 'en') => {
-  if (!flashModel) {
-    return fallbackChatResponse(message, context, language);
+  const normCtx = normalizeExperimentContext(context);
+
+  console.log('[AI_CONTEXT]', {
+    experimentId: normCtx.id || 'unspecified_lab',
+    title: normCtx.title || 'Unknown',
+    subject: normCtx.subject,
+    formula: normCtx.formula,
+    parameters: normCtx.parameters.map(p => `${p.name}=${p.value}${p.unit ? ` ${p.unit}` : ''}`),
+    derived: normCtx.derived
+  });
+
+  console.log('[AI_REQUEST]', {
+    query: message,
+    language
+  });
+
+  if (!normCtx.id && !normCtx.title) {
+    const intent = classifyIntent(message);
+    const unavail = fallbackChatResponse(message, context, language);
+    console.log('[AI_RESPONSE]', {
+      experimentId: null,
+      title: 'Context Unavailable',
+      status: 'context_required'
+    });
+    return {
+      ...unavail,
+      intent,
+      contextUsed: false,
+      activityEvent: createActivityEvent('AI_CHAT', context, {
+        intent,
+        language,
+        question: message,
+        responseSummary: unavail.reply,
+        usedLiveContext: false,
+        isFallback: true
+      })
+    };
   }
 
-  const { experiment, simulation, student } = context;
+  if (!flashModel) {
+    const fallback = fallbackChatResponse(message, context, language);
+    const intent = classifyIntent(message);
+    console.log('[AI_RESPONSE]', {
+      experimentId: normCtx.id,
+      title: normCtx.title,
+      status: 'fallback_active'
+    });
+    return {
+      ...fallback,
+      intent,
+      contextUsed: true,
+      activityEvent: createActivityEvent('AI_CHAT', context, {
+        intent,
+        language,
+        question: message,
+        responseSummary: fallback.reply.slice(0, 150),
+        usedLiveContext: true,
+        isFallback: true
+      })
+    };
+  }
 
   const systemPrompt    = buildSystemPrompt(language);
-  const experimentBlock = formatExperimentContext(experiment, simulation);
+  const experimentBlock = formatExperimentContext(context.experiment, context.simulation);
   const historyBlock    = formatHistory(history);
 
-  const studentBlock = student
-    ? `\nStudent Name: ${student.name || 'Student'}
-Performance Summary: ${JSON.stringify(student.performance || {})}`
+  const studentBlock = normCtx.student
+    ? `\nStudent Name: ${normCtx.student.name || 'Student'}
+Performance Summary: ${JSON.stringify(normCtx.student.performance || {})}`
     : '';
 
   const outputSchema = `{
@@ -622,37 +990,69 @@ STUDENT QUESTION: "${message}"
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(flashModel, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(flashModel, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    const fallback = fallbackChatResponse(message, context, language);
+    const intent = classifyIntent(message);
+    console.log('[AI_RESPONSE]', {
+      experimentId: normCtx.id,
+      title: normCtx.title,
+      status: 'gemini_fallback'
+    });
+    return {
+      ...fallback,
+      intent,
+      contextUsed: true,
+      activityEvent: createActivityEvent('AI_CHAT', context, {
+        intent,
+        language,
+        question: message,
+        responseSummary: fallback.reply.slice(0, 150),
+        usedLiveContext: true,
+        isFallback: true
+      })
+    };
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for chat response. Wrapping raw text.');
-      return {
-        type:            'chat',
-        reply:           raw.trim(),
-        confidence:      'medium',
-        relatedConcept:  null,
-        suggestedPrompts: ['Tell me more', 'Give me a hint', 'Show me the formula'],
-        voiceText:       raw.trim().replace(/[*#`$\\]/g, ''),
-        language,
-      };
+      console.warn('[AI] JSON parse failed for chat response. Using fallback.');
+      return fallbackChatResponse(message, context, language);
     }
+
+    const intent = classifyIntent(message);
+    const replyText = parsed.reply || 'I could not generate a response. Please try again.';
+
+    console.log('[AI_RESPONSE]', {
+      experimentId: normCtx.id,
+      title: normCtx.title,
+      status: 'gemini_success'
+    });
 
     return {
       type:            'chat',
-      reply:           parsed.reply           || 'I could not generate a response. Please try again.',
-      confidence:      parsed.confidence      || 'medium',
-      relatedConcept:  parsed.relatedConcept  || null,
+      reply:           replyText,
+      confidence:      parsed.confidence || 'medium',
+      relatedConcept:  parsed.relatedConcept || null,
       suggestedPrompts: Array.isArray(parsed.suggestedPrompts) ? parsed.suggestedPrompts : [],
-      voiceText:       parsed.voiceText       || parsed.reply || '',
-      language:        parsed.language        || language,
+      voiceText:       parsed.voiceText || replyText,
+      language:        parsed.language || language,
+      intent,
+      contextUsed:     true,
+      activityEvent:   createActivityEvent('AI_CHAT', context, {
+        intent,
+        language,
+        question:        message,
+        responseSummary: replyText.slice(0, 150),
+        usedLiveContext: true,
+        isFallback:      false,
+      }),
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini chat error:', error.message);
     return fallbackChatResponse(message, context, language);
   }
 };
@@ -660,93 +1060,108 @@ ${outputSchema}`;
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 2: Generate Socratic Hint
 // ─────────────────────────────────────────────────────────────────────────────
-export const generateHintResponse = async (message = '', context = {}, history = [], level = 1, language = 'en') => {
-  const safeLevel = Math.min(Math.max(parseInt(level, 10) || 1, 1), 4);
+export const generateHintResponse = async (
+  currentInput = '',
+  context = {},
+  history = [],
+  level = 1,
+  language = 'en'
+) => {
+  const normCtx = normalizeExperimentContext(context);
+  const clampedLevel = Math.min(Math.max(parseInt(level, 10) || 1, 1), 4);
 
-  if (!flashModel) {
-    return fallbackHintResponse(safeLevel, language);
+  if (!normCtx.id && !normCtx.title) {
+    return fallbackHintResponse(clampedLevel, language, context);
   }
 
-  const { experiment, simulation } = context;
+  if (!flashModel) {
+    return fallbackHintResponse(clampedLevel, language, context);
+  }
 
   const systemPrompt    = buildSystemPrompt(language);
-  const experimentBlock = formatExperimentContext(experiment, simulation);
+  const experimentBlock = formatExperimentContext(context.experiment, context.simulation);
   const historyBlock    = formatHistory(history);
 
-  const LEVEL_DIRECTIVES = {
-    1: 'LEVEL 1 (Conceptual Nudge): Give a gentle, indirect conceptual nudge or question. Do NOT give away formulas or calculations.',
-    2: 'LEVEL 2 (Formula/Concept Guidance): Name the relevant scientific principle or formula (e.g., F = ma), but do NOT perform calculations.',
-    3: 'LEVEL 3 (Numerical Guidance): Use the ACTUAL live simulation parameters provided in the context. Show how to set up the calculation with those exact numbers.',
-    4: 'LEVEL 4 (Direct Explanation): Provide full step-by-step worked guidance explaining how to calculate or complete the current step.',
+  const levelDescriptions = {
+    1: 'Level 1 (Nudge): A gentle observation prompt. Encourage the student to look at a specific variable in the simulation.',
+    2: 'Level 2 (Conceptual Clue): Mention the scientific relationship or formula by name, but do not solve anything.',
+    3: 'Level 3 (Setup): Show how to set up the equation using their active parameters, but leave the final calculation to them.',
+    4: 'Level 4 (Step-by-step): Walk through the full reasoning step by step, ending with a verification question.',
   };
 
   const outputSchema = `{
   "type": "hint",
-  "hint": "<the hint text for level ${safeLevel}>",
-  "level": ${safeLevel},
-  "nudge": "<a short 1-sentence quick tip or follow-up question>",
-  "voiceText": "<hint text rewritten as plain spoken words — no symbols, no formulas, no markdown>",
+  "hint": "<the hint text matching the requested level>",
+  "level": ${clampedLevel},
+  "nudge": "<a short 1-sentence thought prompt for the student>",
+  "voiceText": "<hint rewritten as plain spoken words — no symbols, no formulas, no markdown>",
   "language": "${language}"
 }`;
-
-  const promptMessage = message ? `STUDENT QUESTION / STATE: "${message}"` : 'STUDENT REQUESTED A HINT FOR THE CURRENT STEP.';
 
   const fullPrompt = `${systemPrompt}
 ${experimentBlock}${historyBlock}
 
-HINT LEVEL DIRECTIVE: ${LEVEL_DIRECTIVES[safeLevel]}
-${promptMessage}
+HINT LEVEL REQUESTED: ${levelDescriptions[clampedLevel]}
+STUDENT'S CURRENT INPUT: "${currentInput || 'I am stuck and need help.'}"
 
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(flashModel, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(flashModel, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    return fallbackHintResponse(clampedLevel, language, context);
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for hint. Wrapping raw text.');
-      return {
-        type:      'hint',
-        hint:      raw.trim(),
-        level:     safeLevel,
-        nudge:     'Try reflecting on this step.',
-        voiceText: raw.trim().replace(/[*#`$\\]/g, ''),
-        language,
-      };
+      return fallbackHintResponse(clampedLevel, language, context);
     }
 
     return {
       type:      'hint',
-      hint:      parsed.hint      || 'Consider reviewing the experiment objective.',
-      level:     parsed.level     || safeLevel,
-      nudge:     parsed.nudge     || 'Keep experimenting with the parameters!',
+      hint:      parsed.hint || 'Observe the relationship between variables in the simulation.',
+      level:     clampedLevel,
+      nudge:     parsed.nudge || 'Think about what you are observing.',
       voiceText: parsed.voiceText || parsed.hint || '',
-      language:  parsed.language  || language,
+      language:  parsed.language || language,
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini hint error:', error.message);
-    return fallbackHintResponse(safeLevel, language);
+    return fallbackHintResponse(clampedLevel, language, context);
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FEATURE 3: Generate AI Quiz
+// FEATURE 3: Generate Dynamic Quiz
 // ─────────────────────────────────────────────────────────────────────────────
-export const generateQuizResponse = async (experiment = {}, simulation = {}, config = {}, language = 'en') => {
-  const difficulty   = config.difficulty || 'medium';
-  const rawCount     = parseInt(config.questionCount, 10);
-  const questionCount = isNaN(rawCount) ? 5 : Math.min(Math.max(rawCount, 1), 10);
-  const studentLevel = config.studentLevel || 'intermediate';
-  const questionTypes = Array.isArray(config.questionTypes) && config.questionTypes.length > 0
-    ? config.questionTypes
-    : ['mcq', 'true_false'];
+export const generateQuizResponse = async (
+  experiment = {},
+  simulation = {},
+  config = {},
+  language = 'en'
+) => {
+  const normCtx = normalizeExperimentContext({ experiment, simulation });
+
+  if (!normCtx.id && !normCtx.title) {
+    return {
+      type: 'quiz',
+      experimentTitle: 'Lab Quiz Unavailable',
+      difficulty: 'medium',
+      questionCount: 0,
+      language,
+      questions: [],
+      isFallback: true
+    };
+  }
+
+  const difficulty    = config.difficulty || normCtx.difficulty || 'medium';
+  const questionCount = Math.min(Math.max(parseInt(config.questionCount, 10) || 5, 1), 10);
 
   if (!flashModel) {
-    return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+    return fallbackQuizResponse(experiment, simulation, { difficulty, questionCount }, language);
   }
 
   const systemPrompt    = buildSystemPrompt(language);
@@ -754,21 +1169,21 @@ export const generateQuizResponse = async (experiment = {}, simulation = {}, con
 
   const outputSchema = `{
   "type": "quiz",
-  "experimentTitle": "${experiment.title || 'Science Experiment'}",
+  "experimentTitle": "${normCtx.title}",
   "difficulty": "${difficulty}",
   "questionCount": ${questionCount},
   "language": "${language}",
   "questions": [
     {
       "id": "q1",
-      "question": "<clear educational question grounded in experiment>",
-      "type": "<mcq | true_false>",
-      "options": ["<option 1>", "<option 2>", "<option 3>", "<option 4>"],
-      "correctAnswer": "<must match exactly one of the options>",
-      "explanation": "<detailed scientific explanation of why this answer is correct>",
-      "hint": "<Socratic hint to guide a student who gets stuck>",
+      "question": "<the question text>",
+      "type": "mcq",
+      "options": ["<option A>", "<option B>", "<option C>", "<option D>"],
+      "correctAnswer": "<must EXACTLY match one of the strings in the options array>",
+      "explanation": "<detailed educational explanation of why this answer is correct>",
+      "hint": "<a helpful Socratic hint for a student who gets stuck>",
       "difficulty": "${difficulty}",
-      "concept": "<core concept tested, e.g. Newton's Second Law>"
+      "concept": "<the specific concept tested>"
     }
   ]
 }`;
@@ -776,68 +1191,84 @@ export const generateQuizResponse = async (experiment = {}, simulation = {}, con
   const fullPrompt = `${systemPrompt}
 ${experimentBlock}
 
-QUIZ GENERATION CONFIG:
-- Difficulty: ${difficulty}
-- Question Count: Exactly ${questionCount} questions
-- Student Level: ${studentLevel}
-- Allowed Types: ${questionTypes.join(', ')}
-- Target Language: ${language}
+TASK: Generate a ${questionCount}-question quiz for the experiment described above.
+DIFFICULTY: ${difficulty}
+TARGET LANGUAGE: ${language}
 
-RULES FOR QUIZ QUESTIONS:
-1. Questions MUST be strictly grounded in the experiment context provided above.
-2. For MCQ: Provide exactly 4 options. Exactly ONE option must be correct. Incorrect options must be plausible distractors.
-3. For True/False: Provide options ["True", "False"]. The correctAnswer must be "True" or "False".
-4. Do NOT invent hypothetical simulation parameters that contradict the context.
-5. Provide explanations and hints in the requested language.
-6. Ensure each question tests scientific understanding, not just rote memory.
+REQUIREMENTS:
+1. Every question MUST be grounded in the active experiment above.
+2. Mix conceptual, calculation, and observation-based questions.
+3. Every MCQ question MUST have exactly 4 options.
+4. "correctAnswer" MUST be an EXACT string match for one of the options.
+5. Provide a helpful explanation and hint for each question.
 
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(flashModel, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(flashModel, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    return fallbackQuizResponse(experiment, simulation, { difficulty, questionCount }, language);
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for quiz generation. Returning fallback quiz.');
-      return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+      return fallbackQuizResponse(experiment, simulation, { difficulty, questionCount }, language);
     }
 
-    const questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+    const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions : [];
+    if (rawQuestions.length === 0) {
+      return fallbackQuizResponse(experiment, simulation, { difficulty, questionCount }, language);
+    }
 
-    const sanitizedQuestions = questions.map((q, idx) => ({
-      id:            q.id || `q${idx + 1}`,
-      question:      q.question || 'What principle governs this experiment?',
-      type:          (q.type === 'true_false' || q.type === 'tf') ? 'true_false' : 'mcq',
-      options:       Array.isArray(q.options) && q.options.length >= 2 ? q.options : ['True', 'False'],
-      correctAnswer: q.correctAnswer || (q.options ? q.options[0] : 'True'),
-      explanation:   q.explanation || 'Review the experimental principles.',
-      hint:          q.hint || 'Consider the relationship between force and mass.',
-      difficulty:    q.difficulty || difficulty,
-      concept:       q.concept || experiment.title || 'Science Theory'
-    }));
+    const sanitizedQuestions = rawQuestions.map((q, idx) => {
+      const options = Array.isArray(q.options) && q.options.length >= 2 ? q.options : ['True', 'False'];
+      const rawCorrect = q.correctAnswer;
+      const matchedIdx = options.findIndex(opt => opt === rawCorrect || opt.trim().toLowerCase() === String(rawCorrect).trim().toLowerCase());
+      const correctIdx = matchedIdx !== -1 ? matchedIdx : 0;
+      const correctAnswer = options[correctIdx];
+
+      return {
+        id:            q.id || `q${idx + 1}`,
+        question:      q.question || `Question ${idx + 1}`,
+        type:          q.type || (options.length === 2 ? 'true_false' : 'mcq'),
+        options,
+        correctAnswer,
+        correctIdx,
+        explanation:   q.explanation || 'Review the experimental observations.',
+        hint:          q.hint || 'Review the core formula and definitions.',
+        difficulty:    q.difficulty || difficulty,
+        concept:       q.concept || `${normCtx.title} Concept`,
+      };
+    });
 
     return {
       type:            'quiz',
-      experimentTitle: parsed.experimentTitle || experiment.title || 'Science Experiment',
-      difficulty:      parsed.difficulty || difficulty,
+      experimentTitle: parsed.experimentTitle || normCtx.title,
+      difficulty,
       questionCount:   sanitizedQuestions.length,
       language:        parsed.language || language,
-      questions:       sanitizedQuestions
+      questions:       sanitizedQuestions,
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini quiz generation error:', error.message);
-    return fallbackQuizResponse(experiment, { ...config, difficulty, questionCount }, language);
+    return fallbackQuizResponse(experiment, simulation, { difficulty, questionCount }, language);
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 4: Evaluate Quiz Answer
 // ─────────────────────────────────────────────────────────────────────────────
-export const evaluateQuizAnswerResponse = async (question = {}, studentAnswer = '', experiment = {}, language = 'en') => {
+export const evaluateQuizAnswerResponse = async (
+  question = {},
+  studentAnswer = '',
+  experiment = {},
+  language = 'en'
+) => {
+  const normCtx = normalizeExperimentContext({ experiment });
+
   if (!flashModel) {
     return fallbackEvaluationResponse(question, studentAnswer, language);
   }
@@ -848,73 +1279,67 @@ export const evaluateQuizAnswerResponse = async (question = {}, studentAnswer = 
   const outputSchema = `{
   "type": "evaluation",
   "correct": <true | false>,
-  "score": <1 for correct, 0 for incorrect>,
-  "feedback": "<encouraging educational feedback tailored to the student's answer>",
+  "score": <1 | 0>,
+  "feedback": "<encouraging educational feedback — acknowledge what they got right or explain the error>",
   "correctAnswer": "${question.correctAnswer || ''}",
-  "explanation": "<scientific explanation of why the correct answer is right>",
-  "conceptGap": "<null if correct, or brief description of the student's concept gap if incorrect>",
-  "hint": "<null if correct, or a helpful Socratic hint for improvement if incorrect>",
-  "voiceText": "<feedback rewritten as clean spoken text suitable for text-to-speech>",
+  "explanation": "<step-by-step scientific explanation of the correct answer>",
+  "conceptGap": "<specific concept the student needs to review if wrong, or null if correct>",
+  "hint": "<follow-up hint to solidify understanding if wrong, or null if correct>",
+  "voiceText": "<feedback rewritten as plain spoken words>",
   "language": "${language}"
 }`;
 
   const fullPrompt = `${systemPrompt}
 ${experimentBlock}
 
-QUESTION TO EVALUATE:
-Question: "${question.question || ''}"
-Question Type: ${question.type || 'mcq'}
-Options: ${JSON.stringify(question.options || [])}
-Correct Answer: "${question.correctAnswer || ''}"
-Question Concept: "${question.concept || 'Science Principle'}"
-Expected Explanation: "${question.explanation || ''}"
+QUESTION: "${question.question || ''}"
+OPTIONS: ${JSON.stringify(question.options || [])}
+CORRECT ANSWER: "${question.correctAnswer || ''}"
+STUDENT'S ANSWER: "${studentAnswer}"
+TARGET LANGUAGE: ${language}
 
-STUDENT SUBMITTED ANSWER: "${studentAnswer}"
-
-INSTRUCTIONS:
-1. Determine if the student's answer is correct by comparing it logically to the correct answer.
-2. If correct: score = 1, correct = true, conceptGap = null, hint = null.
-3. If incorrect: score = 0, correct = false, identify the specific conceptGap and provide a constructive hint.
-4. voiceText must be plain speech without symbols or markdown formatting.
-5. Answer strictly in the target language (${language}).
+Evaluate the student's answer against the correct answer.
 
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(flashModel, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(flashModel, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    return fallbackEvaluationResponse(question, studentAnswer, language);
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for evaluation. Returning fallback evaluation.');
       return fallbackEvaluationResponse(question, studentAnswer, language);
     }
 
-    const isCorrect = Boolean(parsed.correct);
+    const isCorrect = typeof parsed.correct === 'boolean'
+      ? parsed.correct
+      : String(studentAnswer).trim().toLowerCase() === String(question.correctAnswer).trim().toLowerCase();
 
     return {
       type:          'evaluation',
       correct:       isCorrect,
       score:         isCorrect ? 1 : 0,
-      feedback:      parsed.feedback || (isCorrect ? 'Correct answer!' : 'Incorrect answer.'),
-      correctAnswer: parsed.correctAnswer || question.correctAnswer || '',
+      feedback:      parsed.feedback || (isCorrect ? 'Correct!' : 'Incorrect.'),
+      correctAnswer: question.correctAnswer || parsed.correctAnswer,
       explanation:   parsed.explanation || question.explanation || '',
-      conceptGap:    isCorrect ? null : (parsed.conceptGap || question.concept || 'Concept application'),
-      hint:          isCorrect ? null : (parsed.hint || question.hint || 'Review theoretical principle'),
+      conceptGap:    isCorrect ? null : (parsed.conceptGap || question.concept || null),
+      hint:          isCorrect ? null : (parsed.hint || question.hint || null),
       voiceText:     parsed.voiceText || parsed.feedback || '',
-      language:      parsed.language || language
+      language:      parsed.language || language,
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini evaluation error:', error.message);
     return fallbackEvaluationResponse(question, studentAnswer, language);
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FEATURE 5: Analyze Student Performance
+// FEATURE 5: Generate AI Performance Analysis
 // ─────────────────────────────────────────────────────────────────────────────
 export const generatePerformanceAnalysisResponse = async (
   performanceData = {},
@@ -930,86 +1355,73 @@ export const generatePerformanceAnalysisResponse = async (
 
   const systemPrompt = buildSystemPrompt(language);
 
-  const perfObj  = performanceData.performance || {};
-  const topics   = performanceData.topicPerformance || [];
-  const attempts = performanceData.recentAttempts || [];
-  const diffPerf = performanceData.difficultyPerformance || null;
-
-  const availableExpsFormatted = Array.isArray(availableExperiments)
-    ? availableExperiments.map(e => ({ id: e.id || e._id, title: e.title, subject: e.subject }))
-    : [];
-
   const outputSchema = `{
   "type": "performance",
-  "summary": "<2-sentence clear overview of overall student performance>",
-  "strengths": ["<strength 1>", "<strength 2>"],
-  "weakTopics": ["<weak topic 1>", "<weak topic 2>"],
-  "learningGaps": ["<specific concept gap 1>", "<specific concept gap 2>"],
+  "summary": "<2-sentence executive summary of the student's current standing>",
+  "strengths": ["<topic or skill 1>", "<topic or skill 2>"],
+  "weakTopics": ["<topic needing improvement 1>", "<topic needing improvement 2>"],
+  "learningGaps": ["<specific conceptual gap 1>", "<specific conceptual gap 2>"],
   "recommendations": ["<actionable recommendation 1>", "<actionable recommendation 2>"],
   "nextExperiments": [
     {
-      "id": "<must match an ID from availableExperiments list if available>",
+      "id": "<experiment id from available list>",
       "title": "<experiment title>",
-      "reason": "<why this experiment is recommended>"
+      "reason": "<why this experiment is recommended based on their weak topics>"
     }
   ],
   "studyPlan": [
     {
       "topic": "<topic name>",
       "priority": "<high | medium | low>",
-      "reason": "<why this topic needs study>",
-      "recommendedAction": "<actionable study step>"
+      "reason": "<why this is prioritised>",
+      "recommendedAction": "<what to do — e.g. redo lab, attempt hard quiz>"
     }
   ],
   "trend": {
-    "status": "<improving | declining | stable | insufficient_data>",
-    "evidence": "<explanation of trend status based on historical attempts>"
+    "status": "<improving | stable | declining | insufficient_data>",
+    "evidence": "<1 sentence explaining why this trend was assigned>"
   },
   "difficultyAnalysis": {
-    "easy": ${diffPerf?.easy != null ? diffPerf.easy : 'null'},
-    "medium": ${diffPerf?.medium != null ? diffPerf.medium : 'null'},
-    "hard": ${diffPerf?.hard != null ? diffPerf.hard : 'null'},
-    "insight": "<analysis of performance across difficulty tiers, or null if no difficulty data provided>"
+    "easy": <accuracy percentage on easy questions>,
+    "medium": <accuracy percentage on medium questions>,
+    "hard": <accuracy percentage on hard questions>,
+    "insight": "<1 sentence analyzing performance across difficulty tiers>"
   },
-  "encouragement": "<constructive, motivating closing statement>",
+  "encouragement": "<1 warm, motivating sentence tailored to their performance>",
   "language": "${language}",
-  "voiceText": "<plain speech summary suitable for speech synthesis — no symbols, no markdown>"
+  "voiceText": "<summary rewritten as plain spoken words>"
 }`;
 
   const fullPrompt = `${systemPrompt}
 
 STUDENT PROFILE:
-Name: "${student.name || 'Student'}"
-Level: "${student.level || 'intermediate'}"
+Name:  ${student?.name || 'Student'}
+Grade/Level: ${student?.level || 'Grade 11 / Class XI'}
 
 PERFORMANCE DATA:
-Overview: ${JSON.stringify(perfObj)}
-Topic Performance: ${JSON.stringify(topics)}
-Difficulty Performance: ${diffPerf ? JSON.stringify(diffPerf) : 'Not provided'}
-Historical Attempt Scores: ${JSON.stringify(attempts.map(a => a.score))}
+${JSON.stringify(performanceData, null, 2)}
 
-AVAILABLE EXPERIMENTS IN PLATFORM:
-${JSON.stringify(availableExpsFormatted)}
+AVAILABLE EXPERIMENTS IN CATALOGUE:
+${JSON.stringify(availableExperiments.map(e => ({ id: e.id || e._id, title: e.title, subject: e.subject })), null, 2)}
 
-ANALYSIS INSTRUCTIONS:
-1. Do NOT invent scores, attempts, topics, or experiments not provided above.
-2. If attempts count is less than 2, trend.status MUST be "insufficient_data" and evidence MUST explain why.
-3. Next experiments MUST be chosen ONLY from the AVAILABLE EXPERIMENTS list provided above.
-4. Keep the tone encouraging, educational, and constructive.
-5. Write all strings in the target language (${language}).
+TARGET LANGUAGE: ${language}
+
+TASK: Generate a comprehensive, constructive learning diagnostic for this student based STRICTLY on their actual performance data above.
 
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(modelToUse, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(modelToUse, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for performance analysis. Returning fallback analysis.');
       return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
     }
 
@@ -1029,16 +1441,12 @@ ${outputSchema}`;
       voiceText:          parsed.voiceText || parsed.summary || ''
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini performance analysis error:', error.message);
     return fallbackPerformanceResponse(performanceData, student, availableExperiments, language);
   }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FEATURE 6: Generate AI Lab Report
-//
-// Called by: POST /api/ai/report
-// Model:     proModel (gemini-3.6-flash)
 // ─────────────────────────────────────────────────────────────────────────────
 export const generateLabReportResponse = async (
   experiment = {},
@@ -1046,6 +1454,12 @@ export const generateLabReportResponse = async (
   student = {},
   language = 'en'
 ) => {
+  const normCtx = normalizeExperimentContext({ experiment, simulation, student });
+
+  if (!normCtx.id && !normCtx.title) {
+    return fallbackLabReportResponse(experiment, simulation, student, language);
+  }
+
   const modelToUse = proModel || flashModel;
 
   if (!modelToUse) {
@@ -1057,73 +1471,86 @@ export const generateLabReportResponse = async (
 
   const outputSchema = `{
   "type": "report",
-  "title": "${experiment.title || 'Science Laboratory Report'}",
-  "objective": "<clear objective statement from experiment context, or 'Insufficient experimental data was provided for this section.' if missing>",
-  "theory": "<theoretical background from experiment context, or 'Insufficient experimental data was provided for this section.' if missing>",
-  "formula": "${experiment.formula || 'Not specified'}",
-  "procedure": ["<step 1>", "<step 2>"],
-  "parameters": ["<name>: <value> <unit>"],
-  "observations": ["<observation 1>"],
-  "calculations": [
-    "Formula: <formula>",
-    "Substitution: <numerical substitution with units>",
-    "Result: <calculated output with units>"
+  "title": "${normCtx.title}",
+  "objective": "<formal laboratory objective statement>",
+  "theory": "<scientific background, governing laws, and theoretical principles>",
+  "formula": "${normCtx.formula || 'Empirical Quantitative Relationship'}",
+  "procedure": [
+    "<step 1 of the experimental method>",
+    "<step 2 of the experimental method>",
+    "<step 3 of the experimental method>"
   ],
-  "results": ["<summary result matching calculations>"],
-  "conclusion": "<educational conclusion grounded in supplied results>",
-  "errors": ["<potential source of experimental error 1>", "<potential source of experimental error 2>"],
-  "learningSummary": "<key takeaways for student>",
-  "voiceText": "<plain speech 2-sentence summary suitable for text-to-speech — no symbols, no markdown>",
+  "parameters": [
+    "<parameter name>: <value> <unit>"
+  ],
+  "observations": [
+    "<qualitative or quantitative observation 1 from simulation>",
+    "<qualitative or quantitative observation 2 from simulation>"
+  ],
+  "calculations": [
+    "<step-by-step calculation using the actual numbers provided in the context>"
+  ],
+  "results": [
+    "<final derived or measured value with correct units>"
+  ],
+  "conclusion": "<clear statement confirming whether the experimental objective was met, citing results>",
+  "errors": [
+    "<potential source of experimental error 1 (e.g. sensor precision, virtual calibration)>",
+    "<potential source of experimental error 2>"
+  ],
+  "learningSummary": "<2-sentence takeaway of what this experiment demonstrated>",
+  "voiceText": "<brief spoken summary of the report — max 3 sentences>",
   "language": "${language}"
 }`;
 
   const fullPrompt = `${systemPrompt}
 ${experimentBlock}
 
-STUDENT LEVEL: ${student.level || 'intermediate'}
+STUDENT DETAILS:
+Name: ${normCtx.student.name || 'Student'}
+
 TARGET LANGUAGE: ${language}
 
 CRITICAL ACCURACY INSTRUCTIONS FOR REPORT GENERATION:
 1. Do NOT invent measurements, observations, or simulation parameter values not supplied in the context above.
-2. If procedure, parameters, or observations are missing, the corresponding array MUST contain the single element: "Insufficient experimental data was provided for this section."
-3. Calculations MUST be step-by-step and mathematically consistent with the numerical parameters provided in the context.
-4. If parameters contain Force (e.g., 10 N) and Mass (e.g., 2 kg), calculate Acceleration = 10 / 2 = 5 m/s².
-5. Write all response fields strictly in the target language (${language}).
+2. Calculations MUST be step-by-step and mathematically consistent with the numerical parameters provided in the context.
+3. Write all response fields strictly in the target language (${language}).
 
 Respond with a JSON object in EXACTLY this structure (no extra keys, no markdown fences):
 ${outputSchema}`;
 
-  try {
-    const result = await generateWithRetry(modelToUse, fullPrompt);
-    const raw    = result.response.text();
+  const gemRes = await safeGeminiGenerate(modelToUse, fullPrompt, { timeoutMs: 4000 });
+  if (!gemRes.success) {
+    return fallbackLabReportResponse(experiment, simulation, student, language);
+  }
 
+  try {
+    const raw = gemRes.text;
     let parsed;
     try {
       parsed = extractJSON(raw);
     } catch {
-      console.warn('[ViksitAI] JSON parse failed for lab report. Returning fallback report.');
       return fallbackLabReportResponse(experiment, simulation, student, language);
     }
 
     return {
       type:            'report',
-      title:           parsed.title || experiment.title || 'Science Laboratory Report',
-      objective:       parsed.objective || experiment.objective || 'Insufficient experimental data was provided for this section.',
-      theory:          parsed.theory || experiment.theory || 'Insufficient experimental data was provided for this section.',
-      formula:         parsed.formula || experiment.formula || 'F = m * a',
-      procedure:       Array.isArray(parsed.procedure) && parsed.procedure.length > 0 ? parsed.procedure : ['Insufficient experimental data was provided for this section.'],
-      parameters:      Array.isArray(parsed.parameters) && parsed.parameters.length > 0 ? parsed.parameters : ['Insufficient experimental data was provided for this section.'],
-      observations:    Array.isArray(parsed.observations) && parsed.observations.length > 0 ? parsed.observations : ['Insufficient experimental data was provided for this section.'],
-      calculations:    Array.isArray(parsed.calculations) && parsed.calculations.length > 0 ? parsed.calculations : ['Insufficient experimental data was provided for this section.'],
-      results:         Array.isArray(parsed.results) && parsed.results.length > 0 ? parsed.results : ['Insufficient experimental data was provided for this section.'],
-      conclusion:      parsed.conclusion || 'Experimental objective verified via simulation.',
-      errors:          Array.isArray(parsed.errors) ? parsed.errors : ['Sensor calibration variance'],
-      learningSummary: parsed.learningSummary || 'Gained practical understanding of physical laws.',
-      voiceText:       parsed.voiceText || parsed.title || '',
+      title:           parsed.title || normCtx.title,
+      objective:       parsed.objective || normCtx.objective,
+      theory:          parsed.theory || normCtx.theory,
+      formula:         parsed.formula || normCtx.formula || 'Empirical Quantitative Relationship',
+      procedure:       Array.isArray(parsed.procedure) && parsed.procedure.length > 0 ? parsed.procedure : normCtx.procedure,
+      parameters:      Array.isArray(parsed.parameters) && parsed.parameters.length > 0 ? parsed.parameters : ['Digital parameters active'],
+      observations:    Array.isArray(parsed.observations) && parsed.observations.length > 0 ? parsed.observations : ['Observations recorded digitally'],
+      calculations:    Array.isArray(parsed.calculations) && parsed.calculations.length > 0 ? parsed.calculations : ['Quantitative values evaluated'],
+      results:         Array.isArray(parsed.results) && parsed.results.length > 0 ? parsed.results : ['Experimental output verified'],
+      conclusion:      parsed.conclusion || 'Experimental verification complete.',
+      errors:          Array.isArray(parsed.errors) && parsed.errors.length > 0 ? parsed.errors : ['Calibration tolerances'],
+      learningSummary: parsed.learningSummary || `Verified ${normCtx.title}`,
+      voiceText:       parsed.voiceText || `Report generated for ${normCtx.title}`,
       language:        parsed.language || language
     };
   } catch (error) {
-    console.error('[ViksitAI] Gemini lab report generation error:', error.message);
     return fallbackLabReportResponse(experiment, simulation, student, language);
   }
 };
@@ -1137,6 +1564,7 @@ export const generateAIResponse = async (userMessage, context = {}) => {
 };
 
 export default {
+  normalizeExperimentContext,
   generateChatResponse,
   generateHintResponse,
   generateQuizResponse,

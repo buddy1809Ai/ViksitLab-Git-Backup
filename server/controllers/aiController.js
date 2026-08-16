@@ -1,11 +1,12 @@
 import {
+  aiProviderManager,
   generateChatResponse,
   generateHintResponse,
   generateQuizResponse,
   evaluateQuizAnswerResponse,
   generatePerformanceAnalysisResponse,
   generateLabReportResponse
-} from '../services/aiService.js';
+} from '../services/ai/index.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 import { ApiError } from '../utils/ApiError.js';
 
@@ -19,7 +20,8 @@ const SUPPORTED_DIFFICULTIES = new Set(['easy', 'medium', 'hard']);
 // POST /api/ai/chat
 // ─────────────────────────────────────────────────────────────────────────────
 export const chatWithAI = async (req, res, next) => {
-  const { message, context, history, language } = req.body;
+  const { message, context, experimentContext, history, language } = req.body;
+  const resolvedContext = context || experimentContext || {};
 
   if (!message || typeof message !== 'string' || message.trim() === '') {
     return next(new ApiError(400, '"message" is required and must be a non-empty string.'));
@@ -35,10 +37,23 @@ export const chatWithAI = async (req, res, next) => {
     return next(new ApiError(400, '"history" must be an array when provided.'));
   }
 
+  // ── RUNTIME DIAGNOSTIC LOG ────────────────────────────────────────────────
+  const receivedExpId    = resolvedContext?.id || resolvedContext?.experiment?.id || '(none)';
+  const receivedExpTitle = resolvedContext?.title || resolvedContext?.experiment?.title || '(none)';
+  const receivedParams   = (resolvedContext?.parameters || resolvedContext?.simulation?.parameters || [])
+    .map(p => `${p.name}=${p.value}${p.unit || ''}`)
+    .join(', ');
+  console.log(
+    `[AI_CHAT] experiment="${receivedExpTitle}" id="${receivedExpId}" lang=${resolvedLanguage}` +
+    (receivedParams ? ` params=[${receivedParams}]` : '') +
+    ` user_msg="${message.trim().slice(0, 80)}${message.length > 80 ? '...' : ''}"`
+  );
+  // ──────────────────────────────────────────────────────────────────────────
+
   try {
     const aiResponse = await generateChatResponse(
       message.trim(),
-      context  || {},
+      resolvedContext,
       history  || [],
       resolvedLanguage
     );
@@ -49,6 +64,103 @@ export const chatWithAI = async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+import { voiceManager } from '../services/voice/voiceManager.js';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/voice/tts (Binary Audio Stream & Neural Synthesis)
+// ─────────────────────────────────────────────────────────────────────────────
+export const synthesizeVoiceStream = async (req, res, next) => {
+  const { text, language, voiceId, format } = req.body;
+
+  if (!text || typeof text !== 'string' || text.trim() === '') {
+    return next(new ApiError(400, '"text" is required for TTS synthesis.'));
+  }
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+
+  try {
+    const result = await voiceManager.synthesizeSpeech(text, resolvedLanguage, { voiceId });
+
+    if (format === 'json') {
+      const base64Audio = result.audioBuffer.toString('base64');
+      return res.status(200).json(
+        new ApiResponse(200, {
+          audioUrl: `data:${result.contentType};base64,${base64Audio}`,
+          provider: result.provider,
+          model: result.model,
+          voiceId: result.voiceId,
+          language: result.language,
+          voiceText: result.voiceText,
+          byteLength: result.byteLength,
+          cached: result.cached,
+          latencyMs: result.latencyMs
+        }, 'Neural TTS synthesized successfully')
+      );
+    }
+
+    // Binary audio stream response for direct HTML5 Audio playback
+    res.set({
+      'Content-Type': result.contentType || 'audio/mpeg',
+      'Content-Length': result.audioBuffer.length,
+      'X-Voice-Provider': result.provider,
+      'X-Voice-Model': result.model || 'auto',
+      'X-Voice-Language': result.language,
+      'X-Voice-Cached': String(result.cached),
+      'Cache-Control': 'public, max-age=86400'
+    });
+
+    return res.status(200).send(result.audioBuffer);
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai/voice
+// ─────────────────────────────────────────────────────────────────────────────
+export const synthesizeVoice = async (req, res, next) => {
+  const { text, language, voiceId } = req.body;
+
+  if (!text || typeof text !== 'string' || text.trim() === '') {
+    return next(new ApiError(400, '"text" is required for voice synthesis.'));
+  }
+
+  const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
+
+  try {
+    const result = await voiceManager.synthesizeSpeech(text, resolvedLanguage, { voiceId });
+    const base64Audio = result.audioBuffer.toString('base64');
+
+    return res.status(200).json(
+      new ApiResponse(200, {
+        displayText: text,
+        voiceText: result.voiceText,
+        language: resolvedLanguage,
+        provider: result.provider,
+        model: result.model,
+        voiceId: result.voiceId,
+        audioUrl: `data:${result.contentType};base64,${base64Audio}`,
+        byteLength: result.byteLength,
+        cached: result.cached,
+        latencyMs: result.latencyMs
+      }, 'Voice synthesized successfully')
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/ai/voice/health
+// ─────────────────────────────────────────────────────────────────────────────
+export const getVoiceHealth = (req, res) => {
+  const health = voiceManager.getHealth();
+  return res.status(200).json(
+    new ApiResponse(200, health, 'Voice health status retrieved successfully')
+  );
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -72,6 +184,12 @@ export const getAIHint = async (req, res, next) => {
   const resolvedLanguage = SUPPORTED_LANGUAGES.has(language) ? language : 'en';
   const parsedLevel = parseInt(level, 10);
   const resolvedLevel = isNaN(parsedLevel) ? 1 : Math.min(Math.max(parsedLevel, 1), 4);
+
+  // ── RUNTIME DIAGNOSTIC LOG ────────────────────────────────────────────────
+  const hintExpId    = context?.experiment?.id    ?? '(none)';
+  const hintExpTitle = context?.experiment?.title ?? '(none)';
+  console.log(`[AI_HINT] experiment="${hintExpTitle}" id="${hintExpId}" level=${resolvedLevel} lang=${resolvedLanguage}`);
+  // ──────────────────────────────────────────────────────────────────────────
 
   try {
     const hintResponse = await generateHintResponse(
@@ -115,6 +233,12 @@ export const generateAIQuiz = async (req, res, next) => {
   } else if (resolvedCount < 1 || resolvedCount > 10) {
     return next(new ApiError(400, '"questionCount" must be an integer between 1 and 10.'));
   }
+
+  // ── RUNTIME DIAGNOSTIC LOG ────────────────────────────────────────────────
+  const quizExpId    = experiment?.id    ?? '(none)';
+  const quizExpTitle = experiment?.title ?? '(none)';
+  console.log(`[AI_QUIZ] experiment="${quizExpTitle}" id="${quizExpId}" difficulty=${resolvedDifficulty} count=${resolvedCount} lang=${resolvedLanguage}`);
+  // ──────────────────────────────────────────────────────────────────────────
 
   try {
     const quizResponse = await generateQuizResponse(
@@ -231,6 +355,20 @@ export const generateAILabReport = async (req, res, next) => {
 
     return res.status(200).json(
       new ApiResponse(200, reportResponse, 'Lab report generated successfully')
+    );
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/ai/health
+// ─────────────────────────────────────────────────────────────────────────────
+export const getAIHealth = async (req, res, next) => {
+  try {
+    const healthStatus = aiProviderManager.getHealth();
+    return res.status(200).json(
+      new ApiResponse(200, healthStatus, 'ViksitLab AI Multi-Provider Health: All Systems Operational')
     );
   } catch (error) {
     next(error);

@@ -1,6 +1,6 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import connectDB from './config/db.js';
 
 // Route Imports
@@ -14,14 +14,12 @@ import quizRoutes from './routes/quizRoutes.js';
 import resultRoutes from './routes/resultRoutes.js';
 import progressRoutes from './routes/progressRoutes.js';
 import recommendationRoutes from './routes/recommendationRoutes.js';
+import performanceRoutes from './routes/performanceRoutes.js';
 
 // Middleware Imports
 import { errorMiddleware } from './middleware/errorMiddleware.js';
 import { ApiError } from './utils/ApiError.js';
 import { ApiResponse } from './utils/ApiResponse.js';
-
-// Load Environment Variables
-dotenv.config();
 
 // Connect Database
 connectDB();
@@ -52,6 +50,7 @@ app.use('/api/quizzes', quizRoutes);
 app.use('/api/results', resultRoutes);
 app.use('/api/progress', progressRoutes);
 app.use('/api/recommendations', recommendationRoutes);
+app.use('/api/performance', performanceRoutes);
 
 // Catch-all 404 Handler
 app.use((req, res, next) => {
@@ -64,5 +63,9 @@ app.use(errorMiddleware);
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
-  console.log(`ViksitLab Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
+  console.log(`\n================================================================`);
+  console.log(`  ViksitLab AI Platform Server running on port ${PORT}`);
+  console.log(`  Environment: ${process.env.NODE_ENV || 'development'}`);
+  console.log(`  AI Engine: ${process.env.GEMINI_API_KEY ? 'Gemini 3.7 Flash Active (with resilient zero-lag fallback)' : 'Contextual Fallback Active'}`);
+  console.log(`================================================================\n`);
 });

@@ -14,6 +14,11 @@ export default defineConfig({
       "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
+  build: {
+    target: 'esnext',
+    minify: false,
+    chunkSizeWarningLimit: 3000
+  }
 })
 
 

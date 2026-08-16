@@ -1,16 +1,18 @@
 import { request } from './api';
 
-export const askAIAssistant = async (message, context = {}, history = [], language = 'en') => {
+export const askAIAssistant = async (message, context = {}, history = [], language = 'en', options = {}) => {
   return request('/ai/chat', {
     method: 'POST',
-    body: JSON.stringify({ message, context, history, language })
+    body: JSON.stringify({ message, context, history, language }),
+    ...options
   });
 };
 
-export const getHint = async (message = '', context = {}, history = [], level = 1, language = 'en') => {
+export const getHint = async (message = '', context = {}, history = [], level = 1, language = 'en', options = {}) => {
   return request('/ai/hint', {
     method: 'POST',
-    body: JSON.stringify({ message, context, history, level, language })
+    body: JSON.stringify({ message, context, history, level, language }),
+    ...options
   });
 };
 

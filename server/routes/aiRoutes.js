@@ -1,21 +1,31 @@
 import express from 'express';
 import {
   chatWithAI,
+  synthesizeVoice,
+  synthesizeVoiceStream,
   getAIHint,
   generateAIQuiz,
   evaluateAIQuizAnswer,
   analyzeStudentPerformance,
-  generateAILabReport
+  generateAILabReport,
+  getAIHealth,
+  getVoiceHealth
 } from '../controllers/aiController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// All AI routes require an authenticated user
+// ─── Public Diagnostic / Health Endpoints ─────────────────────────────────────
+router.get('/health', getAIHealth);
+router.get('/voice/health', getVoiceHealth);
+
+// All operational AI routes require an authenticated user
 router.use(authMiddleware);
 
-// ─── Phase 1: Context-aware chat ─────────────────────────────────────────────
+// ─── Phase 1: Context-aware chat & Voice ─────────────────────────────────────
 router.post('/chat', chatWithAI);
+router.post('/voice', synthesizeVoice);
+router.post('/voice/tts', synthesizeVoiceStream);
 
 // ─── Phase 2: Socratic hint system ──────────────────────────────────────────
 router.post('/hint', getAIHint);
